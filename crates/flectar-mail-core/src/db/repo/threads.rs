@@ -29,6 +29,7 @@ fn summary_from_row(row: &Row) -> rusqlite::Result<ThreadSummary> {
                 .unwrap_or_default(),
         ),
         verification_code: row.get("verification_code")?,
+        logo_domain: logo_domain(row)?,
         first_attachment: first_attachment(row)?,
         attachment_total: row.get("attachment_total")?,
         rights: RowRights::ALL,
@@ -56,6 +57,41 @@ fn sent_to(row: &Row) -> rusqlite::Result<Vec<Address>> {
     }
     let named = people.into_iter().find(|list| !list.is_empty());
     Ok(named.unwrap_or_default())
+}
+
+/// A message's From address when its sender's logo may show: a received
+/// message outside Spam that passed DMARC. The app looks for no logo for
+/// other mail, and shows none beside it.
+macro_rules! logo_sender {
+    ($message:literal) => {
+        concat!(
+            "CASE WHEN ",
+            $message,
+            ".sender_verification IN ('domain', 'bimi', 'brand')
+                   AND ",
+            $message,
+            ".is_outgoing = 0 AND ",
+            $message,
+            ".is_draft = 0
+                   AND NOT EXISTS (SELECT 1 FROM folders lf
+                                   WHERE lf.id = ",
+            $message,
+            ".folder_id AND lf.role = 'spam')
+                   AND NOT EXISTS (SELECT 1 FROM message_folders lmf
+                                   JOIN folders lf ON lf.id = lmf.folder_id
+                                   WHERE lmf.message_id = ",
+            $message,
+            ".id AND lf.role = 'spam')
+                 THEN ",
+            $message,
+            ".from_addr END"
+        )
+    };
+}
+
+fn logo_domain(row: &Row) -> rusqlite::Result<Option<String>> {
+    let sender: Option<String> = row.get("logo_sender")?;
+    Ok(sender.and_then(|sender| crate::bimi::logo_domain(&sender, SenderVerification::Domain)))
 }
 
 /// The `first_attachment` column of a list row. A file of a draft can have no
@@ -193,6 +229,13 @@ const SUMMARY_SELECT: &str = concat!(
               FROM messages m WHERE m.thread_id = t.id
               ORDER BY COALESCE(m.internal_date, m.date) DESC LIMIT 1)
              AS verification_code,
+           (SELECT ",
+    logo_sender!("m"),
+    "
+              FROM messages m
+              WHERE m.thread_id = t.id AND m.is_outgoing = 0 AND m.is_draft = 0
+              ORDER BY COALESCE(m.internal_date, m.date) DESC LIMIT 1)
+             AS logo_sender,
            CASE WHEN ",
     has_staged_files!(),
     " THEN
@@ -1269,6 +1312,7 @@ fn message_summary_from_row(row: &Row) -> rusqlite::Result<MessageSummary> {
                 .unwrap_or_default(),
         ),
         verification_code: row.get("verification_code")?,
+        logo_domain: logo_domain(row)?,
         first_attachment: first_attachment(row)?,
         attachment_total: row.get("attachment_total")?,
         rights: RowRights::ALL,
@@ -1307,6 +1351,9 @@ const MESSAGE_SUMMARY_SELECT: &str = concat!(
            (SELECT group_concat(ml.label_id) FROM message_labels ml
               WHERE ml.message_id = m.id) AS label_ids,
            m.verification_code,
+           ",
+    logo_sender!("m"),
+    " AS logo_sender,
            COALESCE(
                (SELECT json_array(-d.id, d.filename, d.mime_type, NULL, 0)
                   FROM draft_attachments d WHERE d.draft_id = m.id AND m.is_draft = 1
@@ -1600,6 +1647,66 @@ mod tests {
                 .as_deref(),
             Some("111111")
         );
+    }
+
+    /// Anyone can write into a conversation under a company's address, so
+    /// the row goes by the newest message received, not by any earlier one.
+    #[test]
+    fn a_row_has_a_logo_only_when_its_newest_received_message_is_genuine() {
+        let conn = crate::db::testutil::conn();
+        crate::db::testutil::seed_account(&conn);
+        let (thread_id, first) =
+            crate::db::testutil::seed_message(&conn, "news@mail.brand.example", "News", true);
+        let logos = || {
+            let thread = get_summary(&conn, thread_id).unwrap().unwrap();
+            let message = conn
+                .query_row(
+                    &format!("{MESSAGE_SUMMARY_SELECT} WHERE m.id = ?1"),
+                    [first],
+                    message_summary_from_row,
+                )
+                .unwrap();
+            (thread.logo_domain, message.logo_domain)
+        };
+        let verified = |id: i64, verification: &str| {
+            conn.execute(
+                "UPDATE messages SET sender_verification = ?2 WHERE id = ?1",
+                params![id, verification],
+            )
+            .unwrap();
+        };
+        let brand = || Some("brand.example".to_owned());
+        assert_eq!(logos(), (None, None));
+        verified(first, "microsoft");
+        assert_eq!(logos(), (None, None));
+        for verification in ["domain", "bimi", "brand"] {
+            verified(first, verification);
+            assert_eq!(logos(), (brand(), brand()));
+        }
+
+        // An answer of the user's own changes nothing.
+        let add = |uid: i64, date: i64, outgoing: bool| {
+            conn.execute(
+                "INSERT INTO messages (thread_id, account_id, folder_id, uid, message_id, subject,
+                 from_addr, date, is_outgoing)
+                 VALUES (?1, 1, 1, ?2, 'm' || ?2, 'Re: News', 'news@mail.brand.example', ?3, ?4)",
+                params![thread_id, uid, date, outgoing],
+            )
+            .unwrap();
+            conn.last_insert_rowid()
+        };
+        add(2, 5000, true);
+        assert_eq!(logos(), (brand(), brand()));
+
+        let forged = add(3, 6000, false);
+        assert_eq!(logos(), (None, brand()));
+        verified(forged, "domain");
+        assert_eq!(logos(), (brand(), brand()));
+
+        // No logo is looked for in Spam.
+        conn.execute("UPDATE folders SET role = 'spam' WHERE id = 1", [])
+            .unwrap();
+        assert_eq!(logos(), (None, None));
     }
 
     #[test]

@@ -167,6 +167,13 @@ fn text_records_keep_each_string() {
     );
     // A string longer than the record is refused.
     assert_eq!(record_in_data(TYPE_TXT, b"\x05abc"), None);
+
+    // DMARC and BIMI put a record's strings together.
+    let strings = vec![b"v=BIMI1; a=htt".to_vec(), b"ps://".to_vec()];
+    assert_eq!(
+        text(Record::Txt(strings)).as_deref(),
+        Some("v=BIMI1; a=https://")
+    );
 }
 
 #[test]

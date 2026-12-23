@@ -152,20 +152,6 @@ impl SenderVerification {
     pub fn is_verified(self) -> bool {
         self != Self::None
     }
-
-    pub fn has_bimi(self) -> bool {
-        matches!(self, Self::Bimi | Self::Brand)
-    }
-}
-
-/// Verified BIMI brand logo data extracted from receiver-stamped headers
-/// (`BIMI-Indicator` and/or `BIMI-Location`) for a sender domain.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BimiLogo {
-    pub domain: String,
-    pub svg: Option<String>,
-    pub location: Option<String>,
 }
 
 impl AuthKind {
@@ -2139,6 +2125,9 @@ pub struct ThreadSummary {
     pub labels: Vec<i64>,
     /// The one-time code the newest message asks its reader to enter.
     pub verification_code: Option<String>,
+    /// The domain whose logo may show for the newest message (see
+    /// [`crate::bimi::logo_domain`]).
+    pub logo_domain: Option<String>,
     /// The thread's first file, from its newest message that has one.
     /// Inline images are not files.
     pub first_attachment: Option<AttachmentMeta>,
@@ -2229,6 +2218,9 @@ pub struct MessageSummary {
     pub reply_reminder_due: bool,
     pub labels: Vec<i64>,
     pub verification_code: Option<String>,
+    /// The domain whose logo may show for the message (see
+    /// [`crate::bimi::logo_domain`]).
+    pub logo_domain: Option<String>,
     /// The message's first file. Inline images are not files.
     pub first_attachment: Option<AttachmentMeta>,
     pub attachment_total: i64,
@@ -4606,12 +4598,12 @@ pub struct Settings {
     pub link_password: bool,
     #[serde(default)]
     pub load_remote_images: bool,
-    /// Load verified BIMI SVG logos and sender favicons from the network.
-    #[serde(default)]
-    pub load_sender_icons: bool,
     /// Exceptions to blocking remote images, shared by all accounts.
     #[serde(default)]
     pub remote_image_senders: crate::remote_images::RemoteImageRules,
+    /// Look for the certified logos of the companies mail comes from (BIMI).
+    #[serde(default)]
+    pub sender_logos: bool,
     /// When an unread message the user opens counts as read.
     #[serde(default)]
     pub mark_read: MarkRead,
@@ -5125,8 +5117,8 @@ impl Default for Settings {
             link_expiry_days: default_link_expiry_days(),
             link_password: false,
             load_remote_images: false,
-            load_sender_icons: false,
             remote_image_senders: Default::default(),
+            sender_logos: false,
             mark_read: MarkRead::Immediately,
             message_view: MessageView::Original,
             plain_text_fixed_width: default_plain_text_fixed_width(),

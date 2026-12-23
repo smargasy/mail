@@ -63,11 +63,9 @@ const MAX_BODY_VALUE_BYTES: usize = 1024 * 1024;
 /// The header fields a body downloaded ahead of time reads, as the whole
 /// message would give them: whether its sender is verified, and how to
 /// unsubscribe.
-const BODY_HEADERS: [&str; 7] = [
+const BODY_HEADERS: [&str; 5] = [
     "From",
     "Authentication-Results",
-    "BIMI-Indicator",
-    "BIMI-Location",
     "List-Unsubscribe",
     "List-Unsubscribe-Post",
     "List-Id",
@@ -3251,15 +3249,10 @@ async fn persist_bodies(ctx: &SyncCtx, account_id: i64, bodies: Vec<DownloadedBo
                             headers.authentication_results,
                         )?;
                     }
-                    let verification =
-                        repo::messages::vouched(&tx, account_id, headers.sender_verification)?;
-                    repo::messages::set_sender_verification(&tx, message_id, verification)?;
-                    repo::messages::store_bimi_logo(
+                    repo::messages::set_sender_verification(
                         &tx,
-                        verification,
-                        headers.from.as_ref().map(|addr| addr.email.as_str()),
-                        headers.bimi_indicator.as_deref(),
-                        headers.bimi_location.as_deref(),
+                        message_id,
+                        repo::messages::vouched(&tx, account_id, headers.sender_verification)?,
                     )?;
                 }
                 // The files listed with the body decide the paperclip, as

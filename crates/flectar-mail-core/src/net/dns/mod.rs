@@ -58,6 +58,21 @@ async fn query(name: &str, kind: u16) -> Option<Vec<Record>> {
     tokio::time::timeout(TIMEOUT, lookup).await.ok()?.ok()?
 }
 
+/// The texts of the TXT records of `name`, each with its strings put
+/// together, as DMARC and BIMI read them (RFC 7208 section 3.3). `None` when
+/// the lookup fails, times out or finds none.
+pub(crate) async fn texts(name: &str) -> Option<Vec<String>> {
+    let records = query(name, TYPE_TXT).await?;
+    Some(records.into_iter().filter_map(text).collect())
+}
+
+fn text(record: Record) -> Option<String> {
+    match record {
+        Record::Txt(strings) => String::from_utf8(strings.concat()).ok(),
+        _ => None,
+    }
+}
+
 /// The host of `domain`'s most preferred mail server, in lowercase. `None`
 /// when the lookup fails, times out, or the domain takes no mail.
 pub(crate) async fn mail_host(domain: &str) -> Option<String> {
@@ -122,37 +137,6 @@ pub(crate) async fn text_value(name: &str, key: &str) -> Option<String> {
             }
             String::from_utf8(string[equals + 1..].to_vec()).ok()
         })
-}
-
-/// The HTTPS SVG logo URL (`l=https://...`) published in a `v=BIMI1` DNS TXT
-/// record at `default._bimi.<domain>`, if any.
-pub(crate) async fn bimi_location(domain: &str) -> Option<String> {
-    let domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
-    if domain.is_empty() {
-        return None;
-    }
-    let records = query(&format!("default._bimi.{domain}"), TYPE_TXT).await?;
-    for record in records {
-        let Record::Txt(strings) = record else {
-            continue;
-        };
-        let joined: Vec<u8> = strings.into_iter().flatten().collect();
-        let Ok(text) = std::str::from_utf8(&joined) else {
-            continue;
-        };
-        let is_bimi1 = text.split(';').any(|part| {
-            part.split_once('=').is_some_and(|(k, v)| {
-                k.trim().eq_ignore_ascii_case("v") && v.trim().eq_ignore_ascii_case("BIMI1")
-            })
-        });
-        if !is_bimi1 {
-            continue;
-        }
-        if let Some(url) = crate::mime::parse_bimi_location(text) {
-            return Some(url);
-        }
-    }
-    None
 }
 
 // Each platform's resolver: the answer records of one kind for a name.
