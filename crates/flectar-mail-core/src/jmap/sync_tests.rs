@@ -1,5 +1,7 @@
 use super::*;
-use crate::accounts::credentials::{CredentialStoreHandle, DevelopmentFileCredentialStore};
+use crate::accounts::credentials::{
+    self, CredentialStoreHandle, DevelopmentFileCredentialStore, Slot,
+};
 use crate::config::Paths;
 use crate::db::Db;
 use crate::models::{ActionKind, ActionParams, MailHistory};
@@ -22,18 +24,22 @@ fn email(id: &str, thread: &str) -> Value {
     })
 }
 
+fn open_context(dir: &std::path::Path) -> SyncCtx {
+    let db = Db::open(&dir.join("mail.db")).unwrap();
+    let credentials: CredentialStoreHandle = Arc::new(DevelopmentFileCredentialStore::new(
+        dir.join("credentials.json"),
+    ));
+    SyncCtx::for_tests(
+        db,
+        Db::deferred_calendar(dir.join("calendar.db")),
+        Arc::new(Paths::for_tests(dir)),
+        credentials,
+    )
+}
+
 async fn fixture() -> (tempfile::TempDir, SyncCtx, AccountConfig) {
     let dir = tempfile::tempdir().unwrap();
-    let db = Db::open(&dir.path().join("mail.db")).unwrap();
-    let credentials: CredentialStoreHandle = Arc::new(DevelopmentFileCredentialStore::new(
-        dir.path().join("credentials.json"),
-    ));
-    let ctx = SyncCtx::for_tests(
-        db,
-        Db::deferred_calendar(dir.path().join("calendar.db")),
-        Arc::new(Paths::for_tests(dir.path())),
-        credentials,
-    );
+    let ctx = open_context(dir.path());
     let mut config = ctx
         .db
         .write(|conn| {
@@ -131,14 +137,31 @@ struct MockJmap {
     /// Email/set refuses every update, naming a property of Email (RFC 8620
     /// section 5.3), which no other type has to know.
     refuse_updates: bool,
+    /// Email/set changes nothing, as the account is read-only (RFC 8620
+    /// section 5.3).
+    read_only: bool,
+    /// The next change by Email/set meets another one, which Stalwart turns
+    /// down as `forbidden`.
+    conflict: AtomicBool,
+    /// Email/import takes no mail.
+    refuse_imports: bool,
     /// EmailSubmission/set sends at once what it was asked to hold.
     ignore_holds: bool,
     /// Emails Email/set no longer finds to destroy, as another app destroyed
     /// them since Email/get read them.
     gone: Vec<&'static str>,
     /// Where the server keeps these Emails: the `mailboxIds` and `keywords`
-    /// of each, as Email/get reports them and Email/set changes them.
+    /// of each, as Email/get reports them and Email/set changes them. Null
+    /// once destroyed.
     places: Arc<std::sync::Mutex<HashMap<String, Value>>>,
+    /// Each change to these, for a server that keeps track of them: what
+    /// Email/changes tells then, in place of `changes`.
+    mail_log: Option<MailLog>,
+    /// Another app files this Email in this mailbox too, right before the
+    /// first Email/set that destroys it.
+    filed_meanwhile: Option<(&'static str, &'static str)>,
+    /// What goes wrong with every Email/set, until a test ends it.
+    trouble: Arc<std::sync::Mutex<Option<Trouble>>>,
     /// Like Cyrus, only a submission's `onSuccessUpdateEmail` moves an Email
     /// into or out of the Scheduled mailbox: Email/set refuses to.
     guard_scheduled: bool,
@@ -146,6 +169,33 @@ struct MockJmap {
     contacts: Option<Arc<std::sync::Mutex<MockContacts>>>,
     /// The calendars the server keeps, when it offers JMAP Calendars.
     calendars: Option<Arc<std::sync::Mutex<MockCalendars>>>,
+    /// Mail accounts the Session lists besides the user's, which a test may
+    /// change while the server runs. The Session keeps its state, as Apache
+    /// James's does.
+    shared_accounts: Arc<std::sync::Mutex<serde_json::Map<String, Value>>>,
+    /// While set, the Session isn't served.
+    session_down: Arc<AtomicBool>,
+    /// The state of the mailboxes.
+    mailbox_state: &'static str,
+    /// The account is someone else's, and shared with the user, whose own is
+    /// `own-account`. The user can't send from it when it is `read_only`.
+    shared: bool,
+    /// Mailboxes the owner of a shared account keeps to themselves: nothing
+    /// tells of them, nor that mail is in them.
+    hidden: Vec<&'static str>,
+    /// Like Stalwart, take uploads only into the user's own account.
+    own_uploads_only: bool,
+}
+
+type MailLog = Arc<std::sync::Mutex<Vec<(String, Change)>>>;
+
+/// What can go wrong with a change of mail.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Trouble {
+    /// The server refuses it, as in a mailbox shared only to read.
+    Refused,
+    /// The server makes it, and its answer never arrives.
+    AnswerLost,
 }
 
 impl Default for MockJmap {
@@ -168,12 +218,24 @@ impl Default for MockJmap {
             blobs: Vec::new(),
             no_header_search: false,
             refuse_updates: false,
+            read_only: false,
+            conflict: AtomicBool::new(false),
+            refuse_imports: false,
             ignore_holds: false,
             gone: Vec::new(),
             places: Arc::default(),
+            mail_log: None,
+            filed_meanwhile: None,
+            trouble: Arc::default(),
             guard_scheduled: false,
             contacts: None,
             calendars: None,
+            shared_accounts: Arc::default(),
+            session_down: Arc::default(),
+            mailbox_state: "mailboxes-0",
+            shared: false,
+            hidden: Vec::new(),
+            own_uploads_only: false,
         }
     }
 }
@@ -188,8 +250,9 @@ struct Mock {
     submissions: Arc<std::sync::Mutex<Vec<Value>>>,
     /// The blobs downloaded, in order.
     downloads: Arc<std::sync::Mutex<Vec<String>>>,
-    /// Where the server keeps the Emails it tracks.
+    /// Where the server keeps the Emails it tracks, and what changed there.
     places: Arc<std::sync::Mutex<HashMap<String, Value>>>,
+    mail_log: Option<MailLog>,
 }
 
 impl Mock {
@@ -260,21 +323,31 @@ impl MockJmap {
             session["accounts"]["mail-account"]["accountCapabilities"][contacts] = capability;
             session["primaryAccounts"][contacts] = json!("mail-account");
         }
-        if self.calendars.is_some() {
+        if let Some(server) = &self.calendars {
             let calendars = "urn:ietf:params:jmap:calendars";
+            let may_create = !server.lock().unwrap().may_not_create;
             session["capabilities"][calendars] = json!({});
             session["accounts"]["mail-account"]["accountCapabilities"][calendars] = json!({
                 "maxCalendarsPerEvent": null, "minDateTime": "1900-01-01T00:00:00Z",
                 "maxDateTime": "2100-01-01T00:00:00Z", "maxExpandedQueryDuration": "P1Y",
-                "maxParticipantsPerEvent": null, "mayCreateCalendar": true
+                "maxParticipantsPerEvent": null, "mayCreateCalendar": may_create
             });
             session["primaryAccounts"][calendars] = json!("mail-account");
+        }
+        let mut account = client::SessionAccount::Own(None);
+        if self.shared {
+            session["accounts"]["own-account"] = session["accounts"]["mail-account"].clone();
+            session["accounts"]["mail-account"]["isPersonal"] = json!(false);
+            session["accounts"]["mail-account"]["isReadOnly"] = json!(self.read_only);
+            session["primaryAccounts"]["urn:ietf:params:jmap:mail"] = json!("own-account");
+            account = client::SessionAccount::Shared("mail-account");
         }
         let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
         let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let downloads = Arc::new(std::sync::Mutex::new(Vec::new()));
         let submissions = self.submissions.clone();
         let places = self.places.clone();
+        let mail_log = self.mail_log.clone();
         let server = Arc::new((self, session));
         let task = tokio::spawn({
             let calls = calls.clone();
@@ -294,12 +367,13 @@ impl MockJmap {
                 }
             }
         });
-        let connected = client::connect_with(
+        let connected = client::connect_as(
+            crate::net::proxy::Owner::App,
             "reader@mail.example",
             "reader@mail.example",
             "example-password",
             &origin,
-            None,
+            account,
         )
         .await
         .unwrap();
@@ -311,6 +385,7 @@ impl MockJmap {
             submissions,
             downloads,
             places,
+            mail_log,
         }
     }
 
@@ -337,6 +412,8 @@ impl MockJmap {
             } else {
                 String::new()
             };
+            // POST /upload/{accountId} HTTP/1.1
+            let account = line.split(['/', ' ']).nth(3).unwrap_or_default().to_owned();
             let mut length = 0;
             loop {
                 line.clear();
@@ -366,13 +443,27 @@ impl MockJmap {
                         .to_owned(),
                 }
             } else if get {
-                session.to_string()
+                if self.session_down.load(Ordering::SeqCst) {
+                    status = "500 Internal Server Error";
+                    json!({"type": "about:blank", "status": 500}).to_string()
+                } else {
+                    let mut session = session.clone();
+                    for (id, account) in self.shared_accounts.lock().unwrap().iter() {
+                        session["accounts"][id] = account.clone();
+                    }
+                    session.to_string()
+                }
+            } else if upload && self.own_uploads_only && account != "own-account" {
+                let refused = ("refused upload".to_owned(), json!(account));
+                calls.lock().unwrap().push(refused);
+                status = "403 Forbidden";
+                json!({"type": "about:blank", "status": 403}).to_string()
             } else if upload {
                 let mut calls = calls.lock().unwrap();
                 calls.push(("upload".to_owned(), json!(body.len())));
                 let uploads = calls.iter().filter(|(name, _)| name == "upload").count();
                 json!({
-                    "accountId": "mail-account", "type": "message/rfc822",
+                    "accountId": account, "type": "message/rfc822",
                     "blobId": format!("uploaded-{uploads}"), "size": body.len()
                 })
                 .to_string()
@@ -475,6 +566,9 @@ impl MockJmap {
         }
         Ok(match method {
             "Email/changes" => {
+                if let Some(log) = &self.mail_log {
+                    return logged_changes(&log.lock().unwrap(), 0, args);
+                }
                 let changes = self.changes.as_ref().unwrap();
                 json!({
                     "accountId": "mail-account", "oldState": "state-0",
@@ -497,7 +591,10 @@ impl MockJmap {
                 let before = condition("before").map(|value| received(&value));
                 let mailbox = condition("inMailbox");
                 let other_than = condition("inMailboxOtherThan");
-                let not_keyword = condition("notKeyword");
+                let not_keywords = conditions
+                    .iter()
+                    .filter_map(|c| c.get("notKeyword")?.as_str())
+                    .collect::<Vec<_>>();
                 // Only Message-ID, as a value in angle brackets.
                 let header = condition("header");
                 if header.is_some() && self.no_header_search {
@@ -525,25 +622,27 @@ impl MockJmap {
                     .as_u64()
                     .map_or(usize::MAX, |limit| limit as usize);
                 let position = args["position"].as_u64().unwrap_or(0) as usize;
-                let matching = self
+                let places = self.places.lock().unwrap();
+                let emails = self
                     .emails
                     .iter()
+                    .filter_map(|email| current(email, &places));
+                let matching = emails
                     .filter(|email| {
-                        after.is_none_or(|after| received(&email["receivedAt"]) > after)
+                        after.is_none_or(|after| received(&email["receivedAt"]) >= after)
                             && before.is_none_or(|before| received(&email["receivedAt"]) < before)
                             && mailbox.as_ref().is_none_or(|mailbox| {
                                 email["mailboxIds"][mailbox.as_str().unwrap()] == true
                             })
                             && outside(email)
                             && named(email)
-                            && not_keyword.as_ref().is_none_or(|keyword| {
-                                let keyword = keyword.as_str().unwrap();
+                            && not_keywords.iter().all(|keyword| {
                                 email["keywords"][keyword] != true
-                                    && !(keyword == "$seen"
+                                    && !(*keyword == "$seen"
                                         && seen.iter().any(|id| email["id"] == id.as_str()))
                             })
                     })
-                    .map(|email| &email["id"])
+                    .map(|email| email["id"].clone())
                     .collect::<Vec<_>>();
                 let ids = matching
                     .iter()
@@ -556,11 +655,42 @@ impl MockJmap {
                     "total": matching.len(), "ids": ids
                 })
             }
-            "Email/set" => self.email_set(args, false),
+            "Email/set" if self.read_only => return Err(json!({"type": "accountReadOnly"})),
+            "Email/set" => {
+                if let Some((id, mailbox)) = self.filed_meanwhile
+                    && args["destroy"]
+                        .as_array()
+                        .is_some_and(|ids| ids.contains(&json!(id)))
+                {
+                    let mut places = self.places.lock().unwrap();
+                    let filed = &mut places.get_mut(id).unwrap()["mailboxIds"];
+                    if filed.get(mailbox).is_none() {
+                        filed[mailbox] = json!(true);
+                        self.log_mail(id, Change::Updated);
+                    }
+                }
+                // Nothing changes once the state asked for has passed (RFC
+                // 8620 section 5.3).
+                if let (Some(log), Some(state)) = (&self.mail_log, args["ifInState"].as_str())
+                    && state != logged_state(log.lock().unwrap().len())
+                {
+                    return Err(json!({"type": "stateMismatch"}));
+                }
+                let answer = self.email_set(args, false);
+                if *self.trouble.lock().unwrap() == Some(Trouble::AnswerLost) {
+                    return Err(json!({"type": "serverPartialFail"}));
+                }
+                answer
+            }
             // Each import is a new Email, named after its blob.
             "Email/import" => {
                 let mut created = serde_json::Map::new();
+                let mut not_created = serde_json::Map::new();
                 for (create_id, import) in args["emails"].as_object().into_iter().flatten() {
+                    if self.refuse_imports {
+                        not_created.insert(create_id.clone(), json!({"type": "forbidden"}));
+                        continue;
+                    }
                     let blob = import["blobId"].as_str().unwrap();
                     created.insert(
                         create_id.clone(),
@@ -572,7 +702,7 @@ impl MockJmap {
                 }
                 json!({
                     "accountId": "mail-account", "oldState": "state-0", "newState": "state-1",
-                    "created": created, "notCreated": {}
+                    "created": created, "notCreated": not_created
                 })
             }
             "Email/get" => {
@@ -587,46 +717,38 @@ impl MockJmap {
                 let mut not_found = Vec::new();
                 for id in ids {
                     let known = self.emails.iter().find(|email| &email["id"] == id);
-                    let place = id.as_str().and_then(|id| places.get(id));
-                    // As Email/set last left it.
-                    let email = match (known, place) {
-                        _ if self.missing.iter().any(|missing| id == missing) => None,
-                        (known, Some(place)) => {
-                            let mut email = known.cloned().unwrap_or_else(|| json!({"id": id}));
-                            email["mailboxIds"] = place["mailboxIds"].clone();
-                            email["keywords"] = place["keywords"].clone();
-                            Some(email)
-                        }
-                        (known, None) => known.cloned(),
-                    };
+                    let tracked = id.as_str().is_some_and(|id| places.contains_key(id));
+                    let known = known.cloned().or(tracked.then(|| json!({"id": id})));
+                    let email = known
+                        .filter(|_| !self.missing.iter().any(|missing| id == missing))
+                        .and_then(|email| current(&email, &places))
+                        .and_then(|email| self.shown(email));
                     match email {
                         Some(email) => list.push(email),
                         None => not_found.push(id),
                     }
                 }
-                let state = if self.changes.is_some() {
-                    "state-1"
-                } else {
-                    "state-0"
+                let state = match &self.mail_log {
+                    Some(log) => logged_state(log.lock().unwrap().len()),
+                    None if self.changes.is_some() => "state-1".to_owned(),
+                    None => "state-0".to_owned(),
                 };
                 json!({"accountId": "mail-account", "state": state, "list": list, "notFound": not_found})
             }
             // Like Stalwart, a Mailbox/get without ids returns no more than
             // maxObjectsInGet mailboxes, without saying so.
             "Mailbox/get" => {
+                let shown = self
+                    .mailboxes
+                    .iter()
+                    .filter(|mailbox| !self.hidden.iter().any(|hidden| mailbox["id"] == *hidden));
                 let list = match args["ids"].as_array() {
-                    Some(ids) => self
-                        .mailboxes
-                        .iter()
+                    Some(ids) => shown
                         .filter(|mailbox| ids.contains(&mailbox["id"]))
                         .collect::<Vec<_>>(),
-                    None => self
-                        .mailboxes
-                        .iter()
-                        .take(self.max_objects_in_get)
-                        .collect(),
+                    None => shown.take(self.max_objects_in_get).collect(),
                 };
-                json!({"accountId": "mail-account", "state": "mailboxes-0", "list": list, "notFound": []})
+                json!({"accountId": "mail-account", "state": self.mailbox_state, "list": list, "notFound": []})
             }
             "Mailbox/changes" => {
                 let changes = self.mailbox_changes.as_ref().unwrap();
@@ -747,6 +869,13 @@ impl MockJmap {
         })
     }
 
+    /// Add to what Email/changes tells, if the server keeps track.
+    fn log_mail(&self, id: &str, change: Change) {
+        if let Some(log) = &self.mail_log {
+            log.lock().unwrap().push((id.to_owned(), change));
+        }
+    }
+
     /// Email/set, as a client asks it, or as a submission's
     /// `onSuccessUpdateEmail` and `onSuccessDestroyEmail` make it (RFC 8621
     /// section 7.5).
@@ -756,15 +885,24 @@ impl MockJmap {
             .iter()
             .find(|mailbox| mailbox["role"] == "scheduled")
             .and_then(|mailbox| mailbox["id"].as_str());
+        let refused = *self.trouble.lock().unwrap() == Some(Trouble::Refused);
         let mut places = self.places.lock().unwrap();
         let mut updated = serde_json::Map::new();
         let mut not_updated = serde_json::Map::new();
         for (id, patch) in args["update"].as_object().into_iter().flatten() {
+            if refused {
+                not_updated.insert(id.clone(), json!({"type": "forbidden"}));
+                continue;
+            }
             if self.refuse_updates {
                 not_updated.insert(
                     id.clone(),
                     json!({"type": "invalidProperties", "properties": ["mailboxIds"]}),
                 );
+                continue;
+            }
+            if self.conflict.swap(false, Ordering::SeqCst) {
+                not_updated.insert(id.clone(), json!({"type": "forbidden"}));
                 continue;
             }
             // Like Cyrus: a keyword or mailbox is only ever true (RFC 8621),
@@ -798,11 +936,16 @@ impl MockJmap {
                         || (patch.get("mailboxIds").is_some()
                             && place["mailboxIds"].get(scheduled).is_some())
                 });
-                if self.guard_scheduled && !by_submission && moves_scheduled {
+                let mut patched = place.clone();
+                apply_patch(&mut patched, patch);
+                if (self.guard_scheduled && !by_submission && moves_scheduled)
+                    || self.forbids(place, &patched)
+                {
                     not_updated.insert(id.clone(), json!({"type": "forbidden"}));
                     continue;
                 }
-                apply_patch(place, patch);
+                *place = patched;
+                self.log_mail(id, Change::Updated);
             }
             if patch["keywords/$seen"] == true && !self.forget_seen {
                 self.seen.lock().unwrap().push(id.clone());
@@ -819,11 +962,18 @@ impl MockJmap {
                     .get(id)
                     .is_some_and(|place| place["mailboxIds"].get(scheduled).is_some())
             });
+            let kept = places
+                .get(id)
+                .is_some_and(|place| self.forbids(place, &Value::Null));
             if self.gone.contains(&id) {
                 not_destroyed.insert(id.to_owned(), json!({"type": "notFound"}));
-            } else if self.guard_scheduled && held {
+            } else if refused || (self.guard_scheduled && held) || kept {
                 not_destroyed.insert(id.to_owned(), json!({"type": "forbidden"}));
             } else {
+                if let Some(place) = places.get_mut(id) {
+                    *place = Value::Null;
+                    self.log_mail(id, Change::Destroyed);
+                }
                 destroyed.push(id.to_owned());
             }
         }
@@ -833,6 +983,63 @@ impl MockJmap {
             "notCreated": {}, "notUpdated": not_updated, "notDestroyed": not_destroyed
         })
     }
+
+    /// `email` without the mailboxes the user isn't told of. None when it is
+    /// in no other.
+    fn shown(&self, mut email: Value) -> Option<Value> {
+        if let Some(mailboxes) = email["mailboxIds"].as_object_mut() {
+            mailboxes.retain(|id, _| !self.hidden.contains(&id.as_str()));
+            if mailboxes.is_empty() {
+                return None;
+            }
+        }
+        Some(email)
+    }
+
+    /// Whether the rights of the mailboxes an Email is in, or is to be in,
+    /// don't allow changing it from `place` to `patched`, or destroying it
+    /// when that is null (RFC 8621 section 2).
+    fn forbids(&self, place: &Value, patched: &Value) -> bool {
+        let refuses = |mailbox: &String, right: &str| {
+            self.mailboxes
+                .iter()
+                .any(|known| known["id"] == mailbox.as_str() && known["myRights"][right] == false)
+        };
+        let set = |place: &Value, property: &str| -> HashSet<String> {
+            let set = place[property].as_object().into_iter().flatten();
+            set.map(|(name, _)| name.clone()).collect()
+        };
+        let (before, after) = (set(place, "mailboxIds"), set(patched, "mailboxIds"));
+        let (had, has) = (set(place, "keywords"), set(patched, "keywords"));
+        before
+            .difference(&after)
+            .any(|id| refuses(id, "mayRemoveItems"))
+            || after
+                .difference(&before)
+                .any(|id| refuses(id, "mayAddItems"))
+            || (!patched.is_null()
+                && had.symmetric_difference(&has).any(|keyword| {
+                    let right = match keyword.as_str() {
+                        "$seen" => "maySetSeen",
+                        _ => "maySetKeywords",
+                    };
+                    before.iter().any(|id| refuses(id, right))
+                }))
+    }
+}
+
+/// `email` as Email/set last left it, for one of `places`. None once it's
+/// destroyed.
+fn current(email: &Value, places: &HashMap<String, Value>) -> Option<Value> {
+    let mut email = email.clone();
+    if let Some(place) = email["id"].as_str().and_then(|id| places.get(id)) {
+        if place.is_null() {
+            return None;
+        }
+        email["mailboxIds"] = place["mailboxIds"].clone();
+        email["keywords"] = place["keywords"].clone();
+    }
+    Some(email)
 }
 
 /// Apply an Email/set patch (RFC 8620 section 5.3) to where an Email is: a
@@ -981,6 +1188,8 @@ struct MockContacts {
     refuse_conversion: bool,
     /// How many more ContactCard/set calls find the cards in another state.
     mismatches: usize,
+    /// Fail the next ContactCard/query at this position.
+    fail_query_at: Option<usize>,
     /// How many cards ContactCard/set created.
     created: usize,
     /// How many address books AddressBook/set created.
@@ -1283,6 +1492,11 @@ impl MockContacts {
             "get" => logged_get(objects, log, args),
             "changes" => logged_changes(log, forgotten, args)?,
             "query" => {
+                let position = args["position"].as_u64().unwrap_or(0) as usize;
+                if method == "ContactCard/query" && self.fail_query_at == Some(position) {
+                    self.fail_query_at = None;
+                    return Err(json!({"type": "serverFail"}));
+                }
                 // No filter, a uid, or an OR of uids.
                 let uids = match &args["filter"] {
                     Value::Null => None,
@@ -1305,7 +1519,6 @@ impl MockContacts {
                     .map(|known| known["id"].as_str().unwrap())
                     .collect::<Vec<_>>();
                 ids.sort_unstable();
-                let position = args["position"].as_u64().unwrap_or(0) as usize;
                 let limit = args["limit"]
                     .as_u64()
                     .map_or(usize::MAX, |limit| limit as usize);
@@ -1363,6 +1576,12 @@ struct MockCalendars {
     /// scheduling messages of, as Stalwart's when it can't reach a guest
     /// (noSupportedScheduleMethods) or doesn't schedule (forbidden).
     refuse_scheduling: Option<Value>,
+    /// How many calendars Calendar/set created.
+    created_calendars: usize,
+    /// The account capability says the user may not create calendars.
+    may_not_create: bool,
+    /// The SetError Calendar/set answers every change with.
+    refuse_calendars: Option<Value>,
 }
 
 impl MockCalendars {
@@ -1377,6 +1596,148 @@ impl MockCalendars {
     fn destroy_event(&mut self, id: &str) {
         self.events.retain(|event| event["id"] != id);
         self.event_log.push((id.to_owned(), Change::Destroyed));
+    }
+
+    /// Destroys a calendar. Its events leave it, and those in no other one
+    /// go too, unless `keep_events` refuses while it has some (draft
+    /// section 4.3).
+    fn destroy_calendar(&mut self, id: &str, keep_events: bool) -> std::result::Result<(), Value> {
+        if !self.calendars.iter().any(|calendar| calendar["id"] == id) {
+            return Err(json!({"type": "notFound"}));
+        }
+        let held = self
+            .events
+            .iter()
+            .filter(|event| event["calendarIds"].get(id).is_some())
+            .cloned()
+            .collect::<Vec<_>>();
+        if keep_events && !held.is_empty() {
+            return Err(json!({"type": "calendarHasEvent"}));
+        }
+        for mut event in held {
+            event["calendarIds"].as_object_mut().unwrap().remove(id);
+            if event["calendarIds"].as_object().unwrap().is_empty() {
+                self.destroy_event(event["id"].as_str().unwrap());
+            } else {
+                self.put_event(event);
+            }
+        }
+        self.calendars.retain(|calendar| calendar["id"] != id);
+        self.calendar_log.push((id.to_owned(), Change::Destroyed));
+        Ok(())
+    }
+
+    /// Calendar/set as the draft's section 4.3 has it.
+    fn set_calendars(&mut self, args: &Value) -> Value {
+        let old_state = logged_state(self.calendar_log.len());
+        let refused = self.refuse_calendars.clone();
+        let (mut created, mut not_created) = (serde_json::Map::new(), serde_json::Map::new());
+        let mut creations = HashMap::new();
+        for (key, calendar) in args["create"].as_object().into_iter().flatten() {
+            if let Some(error) = &refused {
+                not_created.insert(key.clone(), error.clone());
+                continue;
+            }
+            self.created_calendars += 1;
+            let id = format!("cal{}", self.created_calendars);
+            let rights = json!({
+                "mayReadFreeBusy": true, "mayReadItems": true, "mayWriteAll": true,
+                "mayWriteOwn": true, "mayUpdatePrivate": true, "mayRSVP": true,
+                "mayAdmin": true, "mayDelete": true
+            });
+            let mut calendar = calendar.clone();
+            calendar["id"] = json!(id);
+            calendar["isDefault"] = json!(false);
+            calendar["myRights"] = rights.clone();
+            for (property, default) in [
+                ("sortOrder", json!(0)),
+                ("isSubscribed", json!(true)),
+                ("isVisible", json!(true)),
+            ] {
+                if calendar.get(property).is_none() {
+                    calendar[property] = default;
+                }
+            }
+            self.put_calendar(calendar);
+            created.insert(
+                key.clone(),
+                json!({"id": id, "isDefault": false, "myRights": rights}),
+            );
+            creations.insert(format!("#{key}"), id);
+        }
+        let (mut updated, mut not_updated) = (serde_json::Map::new(), serde_json::Map::new());
+        for (id, patch) in args["update"].as_object().into_iter().flatten() {
+            if let Some(error) = &refused {
+                not_updated.insert(id.clone(), error.clone());
+                continue;
+            }
+            match self.calendars.iter().find(|calendar| calendar["id"] == *id) {
+                Some(calendar) => {
+                    let mut calendar = calendar.clone();
+                    MockContacts::patch(&mut calendar, patch);
+                    self.put_calendar(calendar);
+                    updated.insert(id.clone(), Value::Null);
+                }
+                None => {
+                    not_updated.insert(id.clone(), json!({"type": "notFound"}));
+                }
+            }
+        }
+        let (mut destroyed, mut not_destroyed) = (Vec::new(), serde_json::Map::new());
+        let keep_events = !args["onDestroyRemoveEvents"].as_bool().unwrap_or(false);
+        for id in args["destroy"].as_array().into_iter().flatten() {
+            let id = id.as_str().unwrap();
+            let outcome = match &refused {
+                Some(error) => Err(error.clone()),
+                None => self.destroy_calendar(id, keep_events),
+            };
+            match outcome {
+                Ok(()) => destroyed.push(id.to_owned()),
+                Err(error) => {
+                    not_destroyed.insert(id.to_owned(), error);
+                }
+            }
+        }
+        // Only after a set that went through, and the changed calendars
+        // are reported. A calendar the server doesn't have stays as it is,
+        // as does its default.
+        let succeeded =
+            not_created.is_empty() && not_updated.is_empty() && not_destroyed.is_empty();
+        if let Some(chosen) = args["onSuccessSetIsDefault"].as_str().filter(|_| succeeded) {
+            let chosen = creations
+                .get(chosen)
+                .map_or(chosen, String::as_str)
+                .to_owned();
+            if self
+                .calendars
+                .iter()
+                .any(|calendar| calendar["id"] == chosen)
+            {
+                for calendar in self.calendars.clone() {
+                    let is_default = calendar["id"] == chosen;
+                    if calendar["isDefault"] == is_default {
+                        continue;
+                    }
+                    let id = calendar["id"].as_str().unwrap().to_owned();
+                    let mut calendar = calendar.clone();
+                    calendar["isDefault"] = json!(is_default);
+                    self.put_calendar(calendar);
+                    match created.values_mut().find(|created| created["id"] == id) {
+                        Some(created) => created["isDefault"] = json!(is_default),
+                        None => {
+                            updated.insert(id, json!({"isDefault": is_default}));
+                        }
+                    }
+                }
+            }
+        }
+        json!({
+            "accountId": "mail-account", "oldState": old_state,
+            "newState": logged_state(self.calendar_log.len()),
+            "created": created, "notCreated": not_created,
+            "updated": updated, "notUpdated": not_updated,
+            "destroyed": destroyed, "notDestroyed": not_destroyed,
+        })
     }
 
     /// Moves the state of events on with no change to tell, as Cyrus does
@@ -1537,6 +1898,9 @@ impl MockCalendars {
         }
         if method == "CalendarEvent/set" {
             return self.set(args);
+        }
+        if method == "Calendar/set" {
+            return Ok(self.set_calendars(args));
         }
         let (objects, log, forgotten) = if method.starts_with("CalendarEvent/") {
             (&self.events, &self.event_log, self.forgotten)
@@ -3105,6 +3469,83 @@ async fn mailboxes_within_the_get_limit_take_one_request() {
     mock.task.abort();
 }
 
+/// A Session is read again after a while, as a server such as Apache James
+/// lists the accounts it delegates under the same state. Read lately, it
+/// isn't. Changed, its connection gives way, so the pass connects again and
+/// takes the change. One that can't be read leaves the connection as it is.
+#[tokio::test]
+async fn a_session_is_read_again_after_a_while() {
+    let shared = Arc::new(std::sync::Mutex::new(serde_json::Map::new()));
+    let down = Arc::new(AtomicBool::new(false));
+    let mock = MockJmap {
+        shared_accounts: shared.clone(),
+        session_down: down.clone(),
+        ..MockJmap::default()
+    }
+    .start()
+    .await;
+    let base = mock.connected.base_url.clone();
+    shared.lock().unwrap().insert(
+        "team-account".into(),
+        json!({
+            "name": "team@mail.example", "isPersonal": false, "isReadOnly": false,
+            "accountCapabilities": {
+                "urn:ietf:params:jmap:mail": {
+                    "maxMailboxesPerEmail": null, "maxMailboxDepth": 10,
+                    "maxSizeMailboxName": 255, "maxSizeAttachmentsPerEmail": 50_000_000,
+                    "emailQuerySortOptions": ["receivedAt"], "mayCreateTopLevelMailbox": true
+                },
+                "urn:ietf:params:jmap:submission": {
+                    "maxDelayedSend": 0, "submissionExtensions": {}
+                }
+            }
+        }),
+    );
+    let read = std::time::Instant::now();
+    let later = read + SESSION_REREAD_INTERVAL;
+
+    // Read lately, the Session isn't read again, so the change doesn't show.
+    let mut read_at = read;
+    let kept = session_to_reuse(1, Some(mock.connected), &mut read_at, read).await;
+    assert!(kept.is_some());
+    assert_eq!(read_at, read);
+    // A while on it is, and the connection gives way.
+    assert!(
+        session_to_reuse(1, kept, &mut read_at, later)
+            .await
+            .is_none()
+    );
+    assert_eq!(read_at, read);
+
+    // The next connection has the account, and goes on while nothing
+    // changes.
+    let connected = client::connect_with(
+        "reader@mail.example",
+        "reader@mail.example",
+        "example-password",
+        &base,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(connected.client.session().account("team-account").is_some());
+    let kept = session_to_reuse(1, Some(connected), &mut read_at, later).await;
+    assert!(kept.is_some());
+    assert_eq!(read_at, later);
+
+    // A Session that can't be read leaves the connection, and is tried again
+    // after another while.
+    down.store(true, Ordering::SeqCst);
+    let last = later + SESSION_REREAD_INTERVAL;
+    assert!(
+        session_to_reuse(1, kept, &mut read_at, last)
+            .await
+            .is_some()
+    );
+    assert_eq!(read_at, last);
+    mock.task.abort();
+}
+
 #[tokio::test]
 async fn one_connection_carries_every_request_of_a_session() {
     let (_dir, ctx, config) = fixture().await;
@@ -3188,7 +3629,11 @@ fn counted(id: &str, name: &str, role: Option<&str>, unread: u64) -> Value {
 /// Runs a count sync against a server whose Mailbox/changes answers
 /// `changes`, with the account's mailboxes last read at `state`. Returns the
 /// ids each Mailbox/get asked for and whether Mailbox/changes was asked.
-async fn count_sync(ctx: &SyncCtx, state: &str, changes: Value) -> (Vec<Vec<String>>, bool) {
+async fn count_sync(
+    (ctx, config): (&SyncCtx, &AccountConfig),
+    state: &str,
+    changes: Value,
+) -> (Vec<Vec<String>>, bool) {
     let state = state.to_owned();
     ctx.db
         .write(move |conn| {
@@ -3211,7 +3656,9 @@ async fn count_sync(ctx: &SyncCtx, state: &str, changes: Value) -> (Vec<Vec<Stri
     }
     .start()
     .await;
-    sync_mailbox_counts(ctx, 1, &mock.connected).await.unwrap();
+    follow_mailbox_changes(ctx, config, &mock.connected)
+        .await
+        .unwrap();
     let gets = mock
         .calls("Mailbox/get")
         .iter()
@@ -3244,7 +3691,8 @@ async fn only_on_server(ctx: &SyncCtx) -> (Option<i64>, Option<i64>) {
 
 #[tokio::test]
 async fn counts_are_asked_only_for_mailboxes_that_changed() {
-    let (_dir, ctx, _config) = fixture().await;
+    let (_dir, ctx, config) = fixture().await;
+    let account = (&ctx, &config);
     ctx.db
         .write(|conn| {
             conn.execute(
@@ -3267,7 +3715,7 @@ async fn counts_are_asked_only_for_mailboxes_that_changed() {
     };
 
     // First the Inbox alone.
-    let (gets, asked) = count_sync(&ctx, "mailboxes-0", changed(json!([]), false)).await;
+    let (gets, asked) = count_sync(account, "mailboxes-0", changed(json!([]), false)).await;
     assert_eq!(
         (gets, asked),
         (vec![vec!["inbox-remote".to_owned()]], false)
@@ -3275,12 +3723,16 @@ async fn counts_are_asked_only_for_mailboxes_that_changed() {
     assert_eq!(only_on_server(&ctx).await, (Some(3), None));
     assert_eq!(told(), 1);
     // Nothing changed since: nothing asked.
-    let (gets, asked) = count_sync(&ctx, "mailboxes-0", changed(json!([]), false)).await;
+    let (gets, asked) = count_sync(account, "mailboxes-0", changed(json!([]), false)).await;
     assert_eq!((gets.len(), asked), (0, false));
     assert_eq!(told(), 0);
     // Then what changed.
-    let (gets, asked) =
-        count_sync(&ctx, "mailboxes-1", changed(json!(["lists-remote"]), false)).await;
+    let (gets, asked) = count_sync(
+        account,
+        "mailboxes-1",
+        changed(json!(["lists-remote"]), false),
+    )
+    .await;
     assert_eq!((gets, asked), (vec![vec!["lists-remote".to_owned()]], true));
     assert_eq!(only_on_server(&ctx).await, (Some(3), Some(7)));
 
@@ -3296,8 +3748,12 @@ async fn counts_are_asked_only_for_mailboxes_that_changed() {
         })
         .await
         .unwrap();
-    let (gets, asked) =
-        count_sync(&ctx, "mailboxes-2", changed(json!(["inbox-remote"]), false)).await;
+    let (gets, asked) = count_sync(
+        account,
+        "mailboxes-2",
+        changed(json!(["inbox-remote"]), false),
+    )
+    .await;
     assert_eq!((gets.len(), asked), (0, false));
     ctx.db
         .write(move |conn| {
@@ -3309,11 +3765,11 @@ async fn counts_are_asked_only_for_mailboxes_that_changed() {
 
     // When the server cannot tell what changed, other counts may be out of
     // date: only the Inbox's is known again.
-    let (gets, asked) = count_sync(&ctx, "mailboxes-2", changed(json!([]), true)).await;
+    let (gets, asked) = count_sync(account, "mailboxes-2", changed(json!([]), true)).await;
     assert_eq!((gets, asked), (vec![vec!["inbox-remote".to_owned()]], true));
     assert_eq!(only_on_server(&ctx).await, (Some(3), None));
     let (gets, asked) = count_sync(
-        &ctx,
+        account,
         "mailboxes-3",
         json!({"error": "cannotCalculateChanges"}),
     )
@@ -3447,6 +3903,20 @@ async fn folder_role_of(ctx: &SyncCtx, message: i64) -> Option<String> {
             Ok(conn.query_row(
                 "SELECT f.role FROM messages m JOIN folders f ON f.id = m.folder_id
                  WHERE m.id = ?1",
+                [message],
+                |row| row.get(0),
+            )?)
+        })
+        .await
+        .unwrap()
+}
+
+/// Whether message `message` is a draft here.
+async fn is_draft(ctx: &SyncCtx, message: i64) -> bool {
+    ctx.db
+        .read(move |conn| {
+            Ok(conn.query_row(
+                "SELECT is_draft FROM messages WHERE id = ?1",
                 [message],
                 |row| row.get(0),
             )?)
@@ -4018,6 +4488,48 @@ async fn a_send_the_server_filed_in_sent_is_sent() {
     assert_eq!(reader.delivery_status, SenderDeliveryStatus::Confirmed);
 }
 
+/// A message sent leaves Drafts for Sent and is no longer a draft, on the
+/// server and here after the next sync, where the server takes a keyword
+/// off only with null (RFC 8620 section 5.3), as Cyrus does (#876).
+#[tokio::test]
+async fn a_sent_message_leaves_drafts_for_sent() {
+    let (_dir, ctx, config, mock, draft) = with_draft(MockJmap {
+        emails: vec![plans_draft("E1")],
+        places: draft_e1(),
+        changes: Some(json!({"created": [], "updated": ["E1"], "destroyed": []})),
+        ..MockJmap::default()
+    })
+    .await;
+    let send = send_of(&ctx, draft, json!({"jmapPreparedEmailId": "E1"})).await;
+    execute_actions(&ctx, &config, &mock.connected)
+        .await
+        .unwrap();
+    assert_eq!(action(&ctx, send).await.0, "done");
+    assert_eq!(
+        mock.places.lock().unwrap()["E1"],
+        json!({"mailboxIds": {"sent-remote": true}, "keywords": {"$seen": true}})
+    );
+    // The next sync reads it where the server keeps it.
+    ctx.db
+        .write(|conn| {
+            conn.execute(
+                "INSERT INTO jmap_sync_state (account_id, email_state) VALUES (1, 'state-0')
+                 ON CONFLICT(account_id) DO UPDATE SET email_state = excluded.email_state",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    run_sync(&ctx, &config, &mock.connected).await.unwrap();
+    assert_eq!(
+        folder_role_of(&ctx, draft).await.as_deref(),
+        Some(roles::SENT)
+    );
+    assert!(!is_draft(&ctx, draft).await);
+    mock.task.abort();
+}
+
 /// A message carried by the mail sent shows below its text once the sent
 /// copy is next opened, read from the server (#257).
 #[tokio::test]
@@ -4370,9 +4882,8 @@ async fn a_draft_moved_before_its_first_upload_stays_moved() {
             repo::actions::enqueue(&tx, 1, "save_draft", Some(draft), Some(40), &save, None)?;
             let inbox = repo::folders::by_jmap_role(&tx, 1, roles::INBOX)?.unwrap();
             let params = ActionParams {
-                wake_at: None,
                 target_folder_id: Some(inbox.id),
-                label_id: None,
+                ..Default::default()
             };
             let only = [draft];
             crate::apply_thread_action_in(&tx, 40, Some(&only), ActionKind::Move, Some(&params))?;
@@ -4385,8 +4896,10 @@ async fn a_draft_moved_before_its_first_upload_stays_moved() {
         .await
         .unwrap();
     assert_eq!(mock.calls("Email/import").len(), 1);
-    let moved = json!(mock.calls("Email/set")).to_string();
-    assert!(moved.contains("inbox-remote") && !moved.contains("drafts-remote"));
+    assert_eq!(
+        mock.calls("Email/set")[0]["update"]["E-uploaded-1"],
+        json!({"mailboxIds/inbox-remote": true, "mailboxIds/drafts-remote": null})
+    );
     assert_eq!(
         folder_role_of(&ctx, draft).await.as_deref(),
         Some(roles::INBOX)
@@ -5774,6 +6287,117 @@ async fn contacts_are_listed_then_follow_their_changes() {
         .count();
     assert_eq!(listings, 1);
     assert_eq!(mock.calls("AddressBook/changes").len(), 5);
+}
+
+async fn contact_account(ctx: &SyncCtx) -> repo::jmap_contacts::ContactAccount {
+    ctx.db
+        .read(|conn| repo::jmap_contacts::account(conn, 1))
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn contacts_list_again_after_failing_to_list_resubscribed_book() {
+    let (_dir, ctx, _config) = fixture().await;
+    let (mock, server) = contacts_server(
+        vec![
+            address_book("personal", "Personal", true),
+            address_book("team", "Team", false),
+        ],
+        vec![
+            contact_card("ada", "Ada Lovelace", "ada@example.test", &["personal"]),
+            contact_card("bob", "Bob", "bob@example.test", &["team"]),
+        ],
+    );
+    let mock = mock.start().await;
+    assert!(super::super::contacts::sync(&ctx, 1, &mock.connected).await);
+    assert_eq!(
+        saved_contacts(&ctx).await,
+        [saved("Ada Lovelace", "ada@example.test", "Personal")]
+    );
+    let initial = contact_account(&ctx).await;
+    assert!(initial.card_state.is_some());
+
+    // The subscription and the need to list cards again survive a failed query.
+    {
+        let mut server = server.lock().unwrap();
+        server.put_book(address_book("team", "Team", true));
+        server.fail_query_at = Some(0);
+    }
+    assert!(!super::super::contacts::sync(&ctx, 1, &mock.connected).await);
+    let after_failure = contact_account(&ctx).await;
+    assert!(after_failure.book_state.is_some());
+    assert_ne!(after_failure.book_state, initial.book_state);
+    assert_eq!(after_failure.card_state, None);
+
+    // The next sync lists every card again and finds Bob even without any
+    // card change on the server.
+    assert!(super::super::contacts::sync(&ctx, 1, &mock.connected).await);
+    assert_eq!(contact_account(&ctx).await.card_state, initial.card_state);
+    assert_eq!(mock.calls("ContactCard/query").len(), 3);
+    assert_eq!(
+        saved_contacts(&ctx).await,
+        [
+            saved("Ada Lovelace", "ada@example.test", "Personal"),
+            saved("Bob", "bob@example.test", "Team"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn contacts_retry_a_partial_listing_of_a_resubscribed_book_after_restart() {
+    let (dir, ctx, _) = fixture().await;
+    let (mut mock, server) = contacts_server(
+        vec![address_book("team", "Team", false)],
+        vec![
+            contact_card("ada", "Ada", "ada@example.test", &["team"]),
+            contact_card("bob", "Bob", "bob@example.test", &["team"]),
+        ],
+    );
+    mock.max_objects_in_get = 1;
+    let mock = mock.start().await;
+    assert!(super::super::contacts::sync(&ctx, 1, &mock.connected).await);
+    assert!(saved_contacts(&ctx).await.is_empty());
+    assert!(contact_account(&ctx).await.card_state.is_some());
+
+    // The first page saves Ada before the second fails to fetch Bob.
+    {
+        let mut server = server.lock().unwrap();
+        server.put_book(address_book("team", "Team", true));
+        server.fail_query_at = Some(1);
+    }
+    assert!(!super::super::contacts::sync(&ctx, 1, &mock.connected).await);
+    assert_eq!(
+        saved_contacts(&ctx).await,
+        [saved("Ada", "ada@example.test", "Team")]
+    );
+    drop(ctx);
+
+    // Reopening the store must start the listing over without duplicating Ada.
+    let ctx = open_context(dir.path());
+    assert_eq!(contact_account(&ctx).await.card_state, None);
+    let before = mock.calls("ContactCard/query").len();
+    assert!(super::super::contacts::sync(&ctx, 1, &mock.connected).await);
+    let queries = mock.calls("ContactCard/query");
+    let positions = queries[before..]
+        .iter()
+        .map(|query| query["position"].as_u64().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(positions, [0, 1]);
+    assert_eq!(
+        saved_contacts(&ctx).await,
+        [
+            saved("Ada", "ada@example.test", "Team"),
+            saved("Bob", "bob@example.test", "Team"),
+        ]
+    );
+
+    // The completed listing lets the next sync follow changes again.
+    let changes = mock.calls("ContactCard/changes").len();
+    assert!(super::super::contacts::sync(&ctx, 1, &mock.connected).await);
+    assert_eq!(mock.calls("ContactCard/changes").len(), changes + 1);
+    assert_eq!(mock.calls("ContactCard/query").len(), queries.len());
 }
 
 #[tokio::test]
@@ -7485,6 +8109,29 @@ async fn real_server_contacts_switch_from_carddav_without_copies() {
     assert_eq!(rest(&edited), rest(&card));
 }
 
+/// A shared mailbox opens with the sign-in of the account it was added from,
+/// whose session offers that account's own contacts and calendars: that
+/// account syncs them, and the shared mailbox none.
+#[tokio::test]
+async fn shared_mailboxes_keep_no_contacts_or_calendars_of_their_session() {
+    let (_dir, _ctx, config) = fixture().await;
+    let (mut mock, _) = contacts_server(Vec::new(), Vec::new());
+    mock.calendars = calendars_server(Vec::new(), Vec::new()).0.calendars;
+    let mock = mock.start().await;
+    assert!(keeps_calendars_and_contacts(&config));
+    assert_eq!(
+        own_contacts(&config, &mock.connected).as_deref(),
+        Some("mail-account")
+    );
+
+    let mut shared = config.clone();
+    shared.settings.connection.oauth_login_email = Some("owner@mail.example".into());
+    shared.jmap_account_id = Some("team-account".into());
+    assert!(shared.jmap_shared_mailbox());
+    assert!(!keeps_calendars_and_contacts(&shared));
+    assert_eq!(own_contacts(&shared, &mock.connected), None);
+}
+
 fn push(changed: Value) -> jmap_client::event_source::Changes {
     match serde_json::from_value(json!({"@type": "StateChange", "changed": changed})).unwrap() {
         jmap_client::PushObject::StateChange { changed } => {
@@ -7492,6 +8139,103 @@ fn push(changed: Value) -> jmap_client::event_source::Changes {
         }
         _ => unreachable!(),
     }
+}
+
+/// An account that checks only when asked hears of none of its own changes,
+/// yet one wake carries out all of a long queue.
+#[tokio::test]
+async fn a_long_queue_goes_out_without_waiting_for_another_check() {
+    const QUEUED: usize = 45;
+    let (_dir, ctx, _) = fixture().await;
+    let unchanged = json!({
+        "created": [], "updated": [], "destroyed": [], "hasMoreChanges": false
+    });
+    let mock = MockJmap {
+        mailboxes: vec![mailbox("inbox-remote", "Inbox", Some("inbox"))],
+        emails: (0..QUEUED)
+            .map(|n| email(&format!("E{n}"), &format!("T{n}")))
+            .collect(),
+        changes: Some(unchanged.clone()),
+        mailbox_changes: Some(unchanged),
+        max_objects_in_get: 50,
+        ..MockJmap::default()
+    }
+    .start()
+    .await;
+    persist_session(&ctx, 1, &mock.connected).await.unwrap();
+    credentials::store_async(
+        ctx.credentials.clone(),
+        1,
+        Slot::Password,
+        "example-password".into(),
+    )
+    .await
+    .unwrap();
+    let mut config = ctx
+        .db
+        .read(|conn| Ok(repo::accounts::get_config(conn, 1)?.unwrap()))
+        .await
+        .unwrap();
+    config.settings.mail_history = MailHistory::All;
+    config.settings.check_interval = crate::models::CheckInterval::Manual;
+
+    let (commands, rx) = mpsc::channel(4);
+    let (_contacts, contacts_rx) = mpsc::channel(1);
+    let (_settings, settings) = watch::channel(config.settings.clone());
+    let (synced, first_pass) = oneshot::channel();
+    commands
+        .try_send(SyncCmd::SyncNow {
+            complete: Some(synced),
+        })
+        .unwrap();
+    let worker = tokio::spawn(actor(
+        ctx.clone(),
+        config,
+        rx,
+        settings,
+        FolderChecks::default(),
+        ContactRequests {
+            rx: contacts_rx,
+            waiting: Vec::new(),
+        },
+    ));
+    first_pass.await.unwrap().unwrap();
+
+    let queued = ctx
+        .db
+        .write(|conn| {
+            let messages = conn
+                .prepare("SELECT id FROM messages WHERE jmap_id IS NOT NULL")?
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<i64>>>()?;
+            for &id in &messages {
+                repo::actions::enqueue(conn, 1, "star", Some(id), None, &json!({}), None)?;
+            }
+            Ok(messages.len())
+        })
+        .await
+        .unwrap();
+    assert_eq!(queued, QUEUED);
+    commands.try_send(SyncCmd::RunActions).unwrap();
+
+    let waiting = || {
+        ctx.db.read(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM pending_actions WHERE state <> 'done'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )?)
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while waiting().await.unwrap() > 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the rest of the queue goes out");
+    worker.abort();
+    mock.task.abort();
 }
 
 #[tokio::test(start_paused = true)]
@@ -7508,28 +8252,34 @@ async fn wakes_tell_whether_contacts_sync() {
     let mut waiters = Vec::new();
     let deadline = tokio::time::sleep(Duration::from_secs(3600));
     tokio::pin!(deadline);
-    let mut pushes = futures::stream::iter(
-        [
-            json!({"a": {"ContactCard": "s1", "AddressBook": "s2"}}),
-            json!({"a": {"ContactCard": "s3"}, "b": {"Email": "s4"}}),
-            json!({"a": {"Email": "s5", "Mailbox": "s6"}}),
-            json!({"a": {"CalendarEvent": "s7"}}),
-            json!({"a": {"Calendar": "s8", "Email": "s9"}}),
-            json!({"a": {"CalendarEvent": "s10", "ContactCard": "s11"}}),
-        ]
-        .map(|changed| Ok::<_, jmap_client::Error>(PushNotification::StateChange(push(changed)))),
-    );
-    let mut quiet = futures::stream::pending::<jmap_client::Result<PushNotification>>();
+    let (hub, mut listener) = super::super::push::stand_in();
+    // The worker of account "a" follows its mail, contacts and calendars.
+    // "b" is another account of the same sign-in, such as a shared
+    // mailbox, which has a worker of its own.
+    let interest = Interest {
+        mail: Some("a".into()),
+        contacts: Some("a".into()),
+        calendars: Some("a".into()),
+    };
+    let pass_started = tokio::time::Instant::now();
+    let changed = |changed: Value| {
+        hub.send(super::super::push::Heard::Changed(Arc::new(push(changed))))
+            .unwrap();
+    };
     // Calendar tasks are woken on tasks of their own, which run while the
     // test yields.
     macro_rules! wake {
-        ($push:expr) => {{
+        ($listener:expr) => {{
             let wake = next_wake(
                 &mut rx,
                 &mut contacts,
                 &mut settings,
                 &mut waiters,
-                Some($push),
+                Pushes {
+                    listener: $listener,
+                    interest: &interest,
+                    since: pass_started,
+                },
                 deadline.as_mut(),
                 &ctx.calendars,
                 1,
@@ -7540,26 +8290,54 @@ async fn wakes_tell_whether_contacts_sync() {
         }};
     }
     // A push of contacts alone leaves mail be, one of both syncs both, and
-    // one of mail leaves contacts be.
-    assert_eq!(wake!(&mut pushes), Wake::Contacts);
-    assert_eq!(wake!(&mut pushes), Wake::Sync { contacts: true });
-    assert_eq!(wake!(&mut pushes), Wake::Sync { contacts: false });
+    // one of mail leaves contacts be. Mail of the other account is for its
+    // own worker.
+    changed(json!({"a": {"ContactCard": "s1", "AddressBook": "s2"}}));
+    assert_eq!(wake!(Some(&mut listener)), Wake::Contacts);
+    changed(json!({"a": {"ContactCard": "s3"}, "b": {"Email": "s4"}}));
+    assert_eq!(wake!(Some(&mut listener)), Wake::Contacts);
+    changed(json!({"a": {"ContactCard": "s5", "Email": "s6"}}));
+    assert_eq!(wake!(Some(&mut listener)), Wake::Sync { contacts: true });
+    changed(json!({"a": {"Email": "s7", "Mailbox": "s8"}}));
+    assert_eq!(wake!(Some(&mut listener)), Wake::Sync { contacts: false });
+    assert!(nudged.try_recv().is_err());
+    // One of the other account alone wakes nothing, not even the calendar
+    // task.
+    changed(json!({"b": {"Email": "s9", "ContactCard": "s10", "CalendarEvent": "s11"}}));
+    changed(json!({"a": {"Email": "s12"}}));
+    assert_eq!(wake!(Some(&mut listener)), Wake::Sync { contacts: false });
     assert!(nudged.try_recv().is_err());
     // One of calendars alone wakes their task and waits on, so the push of
     // calendars and mail after it is the one that wakes the worker.
-    assert_eq!(wake!(&mut pushes), Wake::Sync { contacts: false });
+    changed(json!({"a": {"CalendarEvent": "s13"}}));
+    changed(json!({"a": {"Calendar": "s14", "Email": "s15"}}));
+    assert_eq!(wake!(Some(&mut listener)), Wake::Sync { contacts: false });
     nudged.try_recv().unwrap();
     nudged.try_recv().unwrap_err();
-    assert_eq!(wake!(&mut pushes), Wake::Contacts);
+    changed(json!({"a": {"CalendarEvent": "s15", "ContactCard": "s16"}}));
+    assert_eq!(wake!(Some(&mut listener)), Wake::Contacts);
     nudged.try_recv().unwrap();
-    // Pushes that stop may have left changes of contacts and calendars
-    // untold.
-    assert_eq!(wake!(&mut pushes), Wake::Sync { contacts: true });
+    // A connection opened before the pass began told of everything since.
+    // One opened later may have left changes of all kinds untold, and so
+    // may pushes the worker fell behind on.
+    hub.send(super::super::push::Heard::Opened { at: pass_started })
+        .unwrap();
+    tokio::time::advance(Duration::from_secs(1)).await;
+    hub.send(super::super::push::Heard::Opened {
+        at: tokio::time::Instant::now(),
+    })
+    .unwrap();
+    assert_eq!(wake!(Some(&mut listener)), Wake::Sync { contacts: true });
+    nudged.try_recv().unwrap();
+    for state in 0..100 {
+        changed(json!({"b": {"Email": format!("t{state}")}}));
+    }
+    assert_eq!(wake!(Some(&mut listener)), Wake::Sync { contacts: true });
     nudged.try_recv().unwrap();
     // A request for contacts is answered once they synced.
     let (done, answered) = oneshot::channel();
     requests.try_send(done).unwrap();
-    assert_eq!(wake!(&mut quiet), Wake::Contacts);
+    assert_eq!(wake!(None), Wake::Contacts);
     contacts.answer();
     answered.await.unwrap();
     // A check asked for syncs contacts too, unlike queued actions or new
@@ -7567,14 +8345,36 @@ async fn wakes_tell_whether_contacts_sync() {
     commands
         .try_send(SyncCmd::SyncNow { complete: None })
         .unwrap();
-    assert_eq!(wake!(&mut quiet), Wake::Sync { contacts: true });
+    assert_eq!(wake!(None), Wake::Sync { contacts: true });
     commands.try_send(SyncCmd::RunActions).unwrap();
-    assert_eq!(wake!(&mut quiet), Wake::Sync { contacts: false });
+    assert_eq!(wake!(None), Wake::Sync { contacts: false });
     settings_tx.send_modify(|_| {});
-    assert_eq!(wake!(&mut quiet), Wake::Sync { contacts: false });
-    assert_eq!(wake!(&mut quiet), Wake::Sync { contacts: true });
+    assert_eq!(wake!(None), Wake::Sync { contacts: false });
+    assert_eq!(wake!(None), Wake::Sync { contacts: true });
     assert!(waiters.is_empty());
     assert!(nudged.try_recv().is_err());
+}
+
+/// Before the worker first connected, it doesn't know which account it
+/// follows: mail of any wakes it, and contacts and calendars of none.
+#[test]
+fn a_worker_that_never_connected_follows_all_mail() {
+    let unknown = Interest::default();
+    let pushed = Pushed::of(
+        &push(json!({"b": {"Email": "s1", "ContactCard": "s2", "CalendarEvent": "s3"}})),
+        &unknown,
+    );
+    assert_eq!(
+        pushed,
+        Pushed {
+            mail: true,
+            contacts: false,
+            calendars: false
+        }
+    );
+    assert_eq!(pushed.wake(), Some(Wake::Sync { contacts: false }));
+    let quiet = Pushed::of(&push(json!({})), &unknown);
+    assert_eq!(quiet.wake(), None);
 }
 
 fn jmap_calendar(id: &str, name: &str, order: u64) -> Value {
@@ -7616,6 +8416,26 @@ fn calendars_server(
         ..MockJmap::default()
     };
     (mock, server)
+}
+
+/// A CalDAV connection of the account to `base_url`, signing in as
+/// `username`.
+async fn caldav_connection(ctx: &SyncCtx, base_url: &str, username: &str) -> i64 {
+    let config = repo::caldav::ConnectionConfig {
+        id: 0,
+        account_id: 1,
+        kind: crate::models::CalendarConnectionKind::Generic,
+        base_url: base_url.to_owned(),
+        username: username.to_owned(),
+        principal_url: None,
+        home_set_url: None,
+        enabled: true,
+        last_error: None,
+    };
+    ctx.calendar_db
+        .write(move |conn| repo::caldav::insert_connection(conn, &config))
+        .await
+        .unwrap()
 }
 
 async fn jmap_connection(ctx: &SyncCtx) -> Option<repo::jmap_calendars::JmapConnection> {
@@ -7884,41 +8704,40 @@ async fn jmap_calendars_sync_while_the_session_offers_them() {
     nudges.try_recv().unwrap();
     assert!(events.try_recv().is_err());
 
-    // A CalDAV server on the same site syncs them in its place, as every
-    // event would show twice, until the user removes it.
-    let caldav = ctx
-        .calendar_db
-        .write({
-            let base_url = format!("{}/dav/", mock.connected.base_url);
-            move |conn| {
-                repo::caldav::insert_connection(
-                    conn,
-                    &repo::caldav::ConnectionConfig {
-                        id: 0,
-                        account_id: 1,
-                        kind: crate::models::CalendarConnectionKind::Generic,
-                        base_url,
-                        username: "reader@mail.example".into(),
-                        principal_url: None,
-                        home_set_url: None,
-                        enabled: true,
-                        last_error: None,
-                    },
-                )
-            }
-        })
-        .await
-        .unwrap();
+    // A CalDAV server on the same site that signs in as someone else, such
+    // as a team, syncs other calendars, which sync beside them.
+    let caldav_at = format!("{}/dav/", mock.connected.base_url);
+    let team = caldav_connection(&ctx, &caldav_at, "team@test.dev").await;
+    offer_calendars(&ctx, &mock, &mut known).await;
+    assert!(jmap_connection(&ctx).await.is_some());
+    assert!(events.try_recv().is_err());
+    // One that signs in as the user syncs them in their place, as every
+    // event would show twice, until the user removes it or switches. What
+    // the server offers stays noted for the switch.
+    let caldav = caldav_connection(&ctx, &caldav_at, "ME@test.dev").await;
     offer_calendars(&ctx, &mock, &mut known).await;
     assert!(jmap_connection(&ctx).await.is_none());
     assert!(matches!(
         events.try_recv(),
         Ok(CoreEvent::CalendarUpdated { account_id: 1 })
     ));
-    ctx.calendar_db
-        .write(move |conn| repo::caldav::remove_connection(conn, caldav))
+    let base_url = mock.connected.base_url.clone();
+    let standing_by = ctx
+        .calendar_db
+        .read(move |conn| repo::jmap_calendars::standing_by(conn, 1, &base_url, "mail-account"))
         .await
         .unwrap();
+    assert!(standing_by);
+    let requests = mock.calls("request").len();
+    offer_calendars(&ctx, &mock, &mut known).await;
+    assert_eq!(mock.calls("request").len(), requests);
+    assert!(events.try_recv().is_err());
+    for connection in [caldav, team] {
+        ctx.calendar_db
+            .write(move |conn| repo::caldav::remove_connection(conn, connection))
+            .await
+            .unwrap();
+    }
     offer_calendars(&ctx, &mock, &mut known).await;
     assert!(jmap_connection(&ctx).await.is_some());
 
@@ -7936,12 +8755,278 @@ async fn jmap_calendars_sync_while_the_session_offers_them() {
     assert!(!jmap_connection(&ctx).await.unwrap().enabled);
     assert!(nudges.try_recv().is_err());
 
-    // A server that no longer offers them has them go.
+    // A server that no longer offers them has them go, and the note too.
     offer_calendars(&ctx, &plain, &mut None).await;
     assert!(jmap_connection(&ctx).await.is_none());
+    let noted = ctx
+        .calendar_db
+        .read(|conn| repo::jmap_calendars::offer_of(conn, 1))
+        .await
+        .unwrap();
+    assert_eq!(noted, None);
     for mock in [plain, drafts, mock] {
         mock.task.abort();
     }
+}
+
+/// The iCalendar a CalDAV server holds for the event `uid` titled `title`,
+/// at the time of the mock's events.
+fn caldav_copy(uid: &str, title: &str) -> String {
+    format!(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\nBEGIN:VEVENT\r\nUID:{uid}\r\n\
+         DTSTAMP:20261201T000000Z\r\nDTSTART;TZID=Europe/Madrid:20261221T090000\r\n\
+         DTEND;TZID=Europe/Madrid:20261221T100000\r\nSUMMARY:{title}\r\nEND:VEVENT\r\n\
+         END:VCALENDAR\r\n"
+    )
+}
+
+/// Stores the CalDAV server's copy of the event `uid` in `calendar`, and
+/// returns its row.
+fn caldav_event(conn: &rusqlite::Connection, calendar: i64, uid: &str, title: &str) -> i64 {
+    let ics = caldav_copy(uid, title);
+    let main = crate::calendar::parse_ics(&ics).remove(0);
+    let href = format!("/dav/{uid}.ics");
+    repo::calendar::upsert_remote(conn, 1, calendar, &href, "\"1\"", &ics, &main).unwrap();
+    conn.query_row(
+        "SELECT id FROM calendar_events WHERE ical_uid = ?1",
+        [uid],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn calendars_switched_from_caldav_keep_their_events() {
+    let (_dir, ctx, _config) = fixture().await;
+    let writable = |id, name, order| {
+        let mut calendar = jmap_calendar(id, name, order);
+        calendar["myRights"]["mayWriteAll"] = json!(true);
+        calendar
+    };
+    let (server, _calendars) = calendars_server(
+        vec![writable("work", "Work", 1), writable("home", "Home", 2)],
+        vec![
+            calendar_event("e1", &["work"], "Standup"),
+            calendar_event("e2", &["home"], "Dentist"),
+            calendar_event("e3", &["work"], "Retro"),
+        ],
+    );
+    let mock = server.start().await;
+    // The user synced the same calendars over CalDAV, on the same site, and
+    // a team's beside them.
+    let caldav_at = format!("{}/dav/", mock.connected.base_url);
+    let mine = caldav_connection(&ctx, &caldav_at, "me").await;
+    let team = caldav_connection(&ctx, &caldav_at, "team@test.dev").await;
+    let seeded = ctx
+        .calendar_db
+        .write(move |conn| {
+            let config = |id| repo::caldav::get_connection(conn, id).map(Option::unwrap);
+            let (mine, team) = (config(mine)?, config(team)?);
+            let calendar = |connection, url: &str, name, color, shows| {
+                repo::caldav::upsert_calendar_with_initial_enabled(
+                    conn,
+                    connection,
+                    url,
+                    Some(name),
+                    color,
+                    false,
+                    shows,
+                )
+            };
+            let work = calendar(&mine, "/dav/work/", "Work", Some("#112233"), true)?;
+            let home = calendar(&mine, "/dav/home/", "Home", None, false)?;
+            let shared = calendar(&team, "/dav/team/", "Team", None, true)?;
+            repo::caldav::set_default_calendar(conn, 1, home)?;
+            let standup = caldav_event(conn, work, "e1@calendar.example", "Standup");
+            // Dismissed here, which the event keeps.
+            conn.execute(
+                "INSERT INTO calendar_reminders
+                   (event_id, occurrence, account_id, due_at, ends_at, dismissed_at)
+                 VALUES (?1, 0, 1, 10, 20, 15)",
+                [standup],
+            )?;
+            // Moved here, which never reached the CalDAV server.
+            let dentist = caldav_event(conn, home, "e2@calendar.example", "Dentist");
+            let moved = caldav_copy("e2@calendar.example", "Dentist moved");
+            repo::calendar::set_series_copy(conn, dentist, &moved, None)?;
+            conn.execute(
+                "UPDATE calendar_events SET dirty = 1, summary = 'Dentist moved' WHERE id = ?1",
+                [dentist],
+            )?;
+            // Gone from the server since the last CalDAV sync.
+            caldav_event(conn, work, "gone@calendar.example", "Gone");
+            // Made here, and never uploaded.
+            let draft = caldav_event(conn, work, "draft@calendar.example", "Draft");
+            conn.execute(
+                "UPDATE calendar_events SET caldav_href = NULL, etag = NULL, dirty = 1, is_local = 1
+                 WHERE id = ?1",
+                [draft],
+            )?;
+            // Deleted here, which never reached the server.
+            let deleted = caldav_event(conn, work, "e3@calendar.example", "Retro");
+            conn.execute(
+                "UPDATE calendar_events SET deleted = 1, dirty = 1 WHERE id = ?1",
+                [deleted],
+            )?;
+            // Known from mail too.
+            let invitation = caldav_event(conn, work, "invite@calendar.example", "Party");
+            conn.execute(
+                "UPDATE calendar_events SET message_id = 77 WHERE id = ?1",
+                [invitation],
+            )?;
+            caldav_event(conn, shared, "team@calendar.example", "Team lunch");
+            Ok((standup, dentist, draft, invitation))
+        })
+        .await
+        .unwrap();
+    let (standup, dentist, draft, invitation) = seeded;
+    offer_calendars(&ctx, &mock, &mut None).await;
+    assert!(jmap_connection(&ctx).await.is_none());
+
+    let connection = ctx
+        .calendar_db
+        .write(move |conn| {
+            let offer = repo::jmap_calendars::offer_of(conn, 1)?.unwrap();
+            let logins = vec!["me".to_owned(), "me@test.dev".to_owned()];
+            let switching: Vec<_> = repo::caldav::account_connections(conn, 1)?
+                .into_iter()
+                .filter(|connection| {
+                    super::super::calendars::syncs_the_same(connection, &offer.base_url, &logins)
+                })
+                .collect();
+            assert_eq!(
+                switching
+                    .iter()
+                    .map(|connection| connection.id)
+                    .collect::<Vec<_>>(),
+                [mine]
+            );
+            let tx = conn.transaction()?;
+            let connection = super::super::calendars::take_over(&tx, &offer, &switching)?;
+            tx.commit()?;
+            Ok(connection)
+        })
+        .await
+        .unwrap();
+    assert_eq!(jmap_connection(&ctx).await.unwrap().id, connection);
+    let synced = calendar_sync(&ctx, &mock, connection).await;
+    assert!(synced.new_events.is_empty());
+
+    // The server's events are the same events here, which kept their ids,
+    // and the calendars look as the user had them.
+    assert_eq!(
+        shown_events(&ctx).await,
+        showing(&[
+            ("Retro", "Work"),
+            ("Standup", "Work"),
+            ("Team lunch", "Team")
+        ])
+    );
+    let rows = ctx
+        .calendar_db
+        .read(|conn| {
+            let rows = conn
+                .prepare(
+                    "SELECT e.id, e.summary, c.display_name, e.is_local, e.message_id,
+                            e.switched_to, e.dirty
+                     FROM calendar_events e LEFT JOIN calendars c ON c.id = e.calendar_id
+                     ORDER BY e.summary",
+                )?
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, bool>(3)?,
+                        row.get::<_, Option<i64>>(4)?,
+                        row.get::<_, Option<i64>>(5)?,
+                        row.get::<_, bool>(6)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .await
+        .unwrap();
+    let row = |title: &str| {
+        rows.iter()
+            .find(|row| row.1 == title)
+            .unwrap_or_else(|| panic!("{title} in {rows:?}"))
+    };
+    assert_eq!(row("Standup").0, standup);
+    // One known from mail stays as mail brought it, the server not having it.
+    assert_eq!(
+        (row("Party").0, row("Party").2.as_deref(), row("Party").4),
+        (invitation, None, Some(77))
+    );
+    // The edit that never went up stays beside the server's event, and the
+    // deletion is undone, as the server has the event.
+    assert_eq!(
+        (row("Dentist").0, row("Dentist").2.as_deref()),
+        (dentist, Some("Home"))
+    );
+    assert!(!row("Dentist").6);
+    let copy = row("Dentist moved (conflict copy)");
+    assert_eq!((copy.2.as_deref(), copy.3), (None, true));
+    assert_eq!(row("Retro").2.as_deref(), Some("Work"));
+    // The event made here stays the user's own, and the one the server no
+    // longer has goes.
+    assert_eq!(
+        (row("Draft").0, row("Draft").2.as_deref(), row("Draft").3),
+        (draft, None, true)
+    );
+    assert!(rows.iter().all(|row| row.1 != "Gone" && row.5.is_none()));
+    let calendars = ctx
+        .calendar_db
+        .read(|conn| repo::caldav::list_calendars(conn, Some(1)))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|calendar| {
+            (
+                calendar.display_name.unwrap(),
+                calendar.connection_id,
+                calendar.color,
+                calendar.enabled,
+                calendar.is_default,
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        calendars,
+        [
+            ("Home".to_owned(), connection, None, false, true),
+            ("Team".to_owned(), team, None, true, false),
+            (
+                "Work".to_owned(),
+                connection,
+                Some("#112233".to_owned()),
+                true,
+                false
+            ),
+        ]
+    );
+    let left = ctx
+        .calendar_db
+        .read(|conn| repo::caldav::account_connections(conn, 1))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|connection| connection.id)
+        .collect::<Vec<_>>();
+    // The JMAP server first, as Settings lists an account's servers.
+    assert_eq!(left, [connection, team]);
+    // A pass of mail keeps them so, and its reminder stays dismissed.
+    offer_calendars(&ctx, &mock, &mut None).await;
+    assert_eq!(jmap_connection(&ctx).await.unwrap().id, connection);
+    let dismissed = ctx
+        .calendar_db
+        .read(move |conn| repo::event_reminders::get(conn, standup, 0))
+        .await
+        .unwrap()
+        .and_then(|state| state.dismissed_at);
+    assert_eq!(dismissed, Some(15));
+    mock.task.abort();
 }
 
 #[tokio::test]
@@ -8940,6 +10025,28 @@ async fn jmap_occurrences_change_on_their_own() {
     mock.task.abort();
 }
 
+/// A body JMAP couldn't download is released as failed, and the reader is
+/// told, instead of loading until the message is opened again (#1116).
+#[tokio::test]
+async fn a_jmap_body_that_failed_to_download_says_so() {
+    use crate::sync::body_failures::{BodyFailure, testing};
+    // Without a password, the request fails before it reaches the server.
+    let mut fixture = testing::refused("jmap", false).await;
+    let requests = fixture.request();
+    body_actor(fixture.ctx.clone(), fixture.config.clone(), requests).await;
+    fixture.assert_failed(BodyFailure::Failed).await;
+}
+
+/// A JMAP server that can't be reached says to check the connection.
+#[tokio::test]
+async fn a_jmap_server_out_of_reach_says_to_check_the_connection() {
+    use crate::sync::body_failures::{BodyFailure, testing};
+    let mut fixture = testing::refused("jmap", true).await;
+    let requests = fixture.request();
+    body_actor(fixture.ctx.clone(), fixture.config.clone(), requests).await;
+    fixture.assert_failed(BodyFailure::Unreachable).await;
+}
+
 /// A meeting the user organizes, made here as the app makes one in the
 /// default calendar, inviting `guests`, which the server is to tell of it
 /// when `server_schedules` (see [`crate::event_edit::server_schedules`]).
@@ -9799,4 +10906,435 @@ async fn jmap_scheduling_is_for_the_users_mailto_identities() {
         assert!(scheduling.addresses.is_empty());
     }
     mock.task.abort();
+}
+
+/// A calendar the user may write events in and delete, as their own.
+fn own_calendar(id: &str, name: &str, order: u64) -> Value {
+    let mut calendar = jmap_calendar(id, name, order);
+    calendar["myRights"] = json!({
+        "mayReadItems": true, "mayWriteAll": true, "mayWriteOwn": true,
+        "mayUpdatePrivate": true, "mayDelete": true
+    });
+    calendar
+}
+
+/// The calendars of the mock's server as the account's settings list them.
+async fn managed_calendars(ctx: &SyncCtx, mock: &Mock) -> crate::models::JmapCalendars {
+    super::super::calendars::calendars_to_manage(&ctx.calendar_db, &mock.connected, 1)
+        .await
+        .unwrap()
+}
+
+/// Makes `change` to the calendars of the mock's server as the account's
+/// settings do: whether the calendars here changed, and the calendars then.
+async fn change_calendars(
+    ctx: &SyncCtx,
+    mock: &Mock,
+    change: crate::models::CalendarChange,
+) -> crate::error::Result<(bool, crate::models::JmapCalendars)> {
+    super::super::calendars::change_calendars(&ctx.calendar_db, &mock.connected, 1, change).await
+}
+
+fn calendar_names(calendars: &crate::models::JmapCalendars) -> Vec<&str> {
+    calendars
+        .calendars
+        .iter()
+        .map(|calendar| calendar.name.as_str())
+        .collect()
+}
+
+fn calendar_named<'a>(
+    calendars: &'a crate::models::JmapCalendars,
+    name: &str,
+) -> &'a crate::models::JmapCalendar {
+    calendars
+        .calendars
+        .iter()
+        .find(|calendar| calendar.name == name)
+        .unwrap()
+}
+
+/// The calendars of `connection` here, by name: their names, colors, and
+/// whether new events go to them.
+async fn calendars_here(ctx: &SyncCtx, connection: i64) -> Vec<(String, Option<String>, bool)> {
+    let mut here = ctx
+        .calendar_db
+        .read(move |conn| repo::caldav::connection_calendars(conn, connection))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|calendar| {
+            let name = calendar.display_name.unwrap_or_default();
+            (name, calendar.color, calendar.is_default)
+        })
+        .collect::<Vec<_>>();
+    here.sort();
+    here
+}
+
+fn here(name: &str, color: Option<&str>, is_default: bool) -> (String, Option<String>, bool) {
+    (name.to_owned(), color.map(str::to_owned), is_default)
+}
+
+#[tokio::test]
+async fn jmap_calendars_list_as_the_server_has_them() {
+    let (_dir, ctx, _config) = fixture().await;
+    let mut personal = own_calendar("personal", "Personal", 1);
+    personal["color"] = json!("#E87924");
+    let mut team = own_calendar("team", "Team", 2);
+    team["shareWith"] = json!({"p2": {"mayReadItems": true}});
+    let mut holidays = jmap_calendar("holidays", "holidays", 0);
+    holidays["isSubscribed"] = json!(false);
+    holidays["color"] = json!("purple");
+    let (server, calendars) = calendars_server(vec![team, personal, holidays], Vec::new());
+    calendars.lock().unwrap().may_not_create = true;
+    let mock = server.start().await;
+    let connection = calendars_offered(&ctx, &mock).await;
+    calendar_sync(&ctx, &mock, connection).await;
+    let listed = managed_calendars(&ctx, &mock).await;
+    // By their order, then by name in any case.
+    assert_eq!(calendar_names(&listed), ["holidays", "Personal", "Team"]);
+    assert!(!listed.may_create && listed.has_default);
+    // One that doesn't sync here has the server's color.
+    let holidays = calendar_named(&listed, "holidays");
+    assert!(!holidays.is_subscribed && !holidays.may_write && !holidays.may_delete);
+    assert_eq!(holidays.calendar_id, None);
+    assert_eq!(holidays.color.as_deref(), Some("#800080"));
+    // Those that sync are as they show here.
+    let personal = calendar_named(&listed, "Personal");
+    assert!(personal.is_default && personal.is_subscribed && !personal.shared);
+    assert!(personal.may_write && personal.may_delete);
+    assert!(personal.calendar_id.is_some());
+    assert_eq!(personal.color.as_deref(), Some("#e87924"));
+    let team = calendar_named(&listed, "Team");
+    assert!(team.shared && !team.is_default && team.color.is_none());
+    mock.task.abort();
+}
+
+/// A server that predates `isDefault` has no default for the user to
+/// choose.
+#[tokio::test]
+async fn jmap_calendars_may_have_no_default() {
+    let (_dir, ctx, _config) = fixture().await;
+    let mut personal = own_calendar("personal", "Personal", 1);
+    personal.as_object_mut().unwrap().remove("isDefault");
+    let (server, _calendars) = calendars_server(vec![personal], Vec::new());
+    let mock = server.start().await;
+    let listed = managed_calendars(&ctx, &mock).await;
+    assert!(listed.may_create && !listed.has_default);
+    assert!(!calendar_named(&listed, "Personal").is_default);
+    mock.task.abort();
+}
+
+#[tokio::test]
+async fn jmap_calendar_changes_go_to_the_server_and_events_follow() {
+    use crate::models::CalendarChange::*;
+    let (_dir, ctx, _config) = fixture().await;
+    let (server, calendars) = calendars_server(
+        vec![
+            own_calendar("personal", "Personal", 1),
+            own_calendar("team", "Team", 2),
+        ],
+        vec![
+            calendar_event("e1", &["personal"], "Dentist"),
+            calendar_event("e2", &["team"], "Standup"),
+            calendar_event("e3", &["personal", "team"], "Review"),
+        ],
+    );
+    let mock = server.start().await;
+    let connection = calendars_offered(&ctx, &mock).await;
+    let sync = || calendar_sync(&ctx, &mock, connection);
+    sync().await;
+
+    // A new calendar syncs here.
+    let create = Create {
+        name: "Clients".into(),
+    };
+    let (changed, listed) = change_calendars(&ctx, &mock, create).await.unwrap();
+    assert!(!changed);
+    assert_eq!(calendar_names(&listed), ["Clients", "Personal", "Team"]);
+    let clients = calendar_named(&listed, "Clients");
+    assert!(clients.is_subscribed && !clients.is_default && clients.may_write);
+    assert_eq!(clients.calendar_id, None);
+    assert_eq!(
+        mock.calls("Calendar/set")[0]["create"]["calendar"]["name"],
+        "Clients"
+    );
+    sync().await;
+    let listed = managed_calendars(&ctx, &mock).await;
+    assert!(calendar_named(&listed, "Clients").calendar_id.is_some());
+
+    // Renamed, its events show under its new name.
+    let rename = Rename {
+        id: "team".into(),
+        name: "Team A".into(),
+    };
+    change_calendars(&ctx, &mock, rename).await.unwrap();
+    sync().await;
+    assert_eq!(
+        shown_events(&ctx).await,
+        showing(&[
+            ("Dentist", "Personal"),
+            ("Review", "Personal"),
+            ("Standup", "Team A")
+        ])
+    );
+
+    // A color and a default the server took show here at once. A server
+    // may keep its default, as it does for a calendar it doesn't have, and
+    // says nothing then.
+    let recolor = Recolor {
+        id: "team".into(),
+        color: "#8b5cf6".into(),
+    };
+    let (changed, listed) = change_calendars(&ctx, &mock, recolor).await.unwrap();
+    assert!(changed);
+    assert_eq!(
+        calendar_named(&listed, "Team A").color.as_deref(),
+        Some("#8b5cf6")
+    );
+    let (changed, listed) = change_calendars(&ctx, &mock, MakeDefault { id: "team".into() })
+        .await
+        .unwrap();
+    assert!(changed);
+    assert!(calendar_named(&listed, "Team A").is_default);
+    assert!(!calendar_named(&listed, "Personal").is_default);
+    let (changed, kept) = change_calendars(&ctx, &mock, MakeDefault { id: "gone".into() })
+        .await
+        .unwrap();
+    assert!(!changed);
+    assert_eq!(kept, listed);
+    let chosen = [
+        here("Clients", None, false),
+        here("Personal", None, false),
+        here("Team A", Some("#8b5cf6"), true),
+    ];
+    assert_eq!(calendars_here(&ctx, connection).await, chosen);
+    {
+        let server = calendars.lock().unwrap();
+        let team = server
+            .calendars
+            .iter()
+            .find(|calendar| calendar["id"] == "team");
+        assert_eq!(team.unwrap()["color"], "#8b5cf6");
+    }
+    // The sync that follows finds them as they are.
+    sync().await;
+    assert_eq!(calendars_here(&ctx, connection).await, chosen);
+
+    // Unsubscribed, its events stay on the server, but for those in
+    // another calendar, and new events go to another one here. Subscribed
+    // again, they come back.
+    let hidden = Subscribe {
+        id: "team".into(),
+        subscribed: false,
+    };
+    let (_, listed) = change_calendars(&ctx, &mock, hidden).await.unwrap();
+    assert!(!calendar_named(&listed, "Team A").is_subscribed);
+    sync().await;
+    assert_eq!(
+        shown_events(&ctx).await,
+        showing(&[("Dentist", "Personal"), ("Review", "Personal")])
+    );
+    assert_eq!(
+        calendars_here(&ctx, connection).await,
+        [here("Clients", None, false), here("Personal", None, true)]
+    );
+    let shown = Subscribe {
+        id: "team".into(),
+        subscribed: true,
+    };
+    change_calendars(&ctx, &mock, shown).await.unwrap();
+    sync().await;
+    assert_eq!(shown_events(&ctx).await.len(), 3);
+
+    // Deleted with the events that were only in it.
+    let (_, listed) = change_calendars(&ctx, &mock, Delete { id: "team".into() })
+        .await
+        .unwrap();
+    assert_eq!(calendar_names(&listed), ["Clients", "Personal"]);
+    let set = mock.calls("Calendar/set");
+    assert_eq!(set.last().unwrap()["onDestroyRemoveEvents"], true);
+    sync().await;
+    assert_eq!(
+        shown_events(&ctx).await,
+        showing(&[("Dentist", "Personal"), ("Review", "Personal")])
+    );
+
+    // A change the server refuses says why, and changes nothing here.
+    calendars.lock().unwrap().refuse_calendars =
+        Some(json!({"type": "forbidden", "description": "Not yours to change"}));
+    let recolor = Recolor {
+        id: "personal".into(),
+        color: "#26a269".into(),
+    };
+    let error = change_calendars(&ctx, &mock, recolor).await.unwrap_err();
+    assert!(error.to_string().contains("Not yours to change"), "{error}");
+    assert_eq!(
+        calendars_here(&ctx, connection).await,
+        [here("Clients", None, false), here("Personal", None, true)]
+    );
+    calendars.lock().unwrap().refuse_calendars = Some(json!({"type": "forbidden"}));
+    let create = Create {
+        name: "More".into(),
+    };
+    let error = change_calendars(&ctx, &mock, create).await.unwrap_err();
+    assert!(
+        error.to_string().contains("refused the change: forbidden"),
+        "{error}"
+    );
+    // Cyrus keeps the user subscribed to their own calendars.
+    calendars.lock().unwrap().refuse_calendars =
+        Some(json!({"type": "invalidProperties", "properties": ["isSubscribed"]}));
+    let hidden = Subscribe {
+        id: "personal".into(),
+        subscribed: false,
+    };
+    let error = change_calendars(&ctx, &mock, hidden).await.unwrap_err();
+    assert!(
+        error.to_string().contains("always keeps it synced"),
+        "{error}"
+    );
+    mock.task.abort();
+}
+
+/// The color and the default the user chose for a calendar on another
+/// device show here too. A color of this device's own, such as one a
+/// switch from CalDAV kept, stays while the server's doesn't change.
+#[tokio::test]
+async fn jmap_calendar_colors_and_defaults_chosen_elsewhere_follow() {
+    let (_dir, ctx, _config) = fixture().await;
+    let mut team = own_calendar("team", "Team", 2);
+    team["color"] = json!("#3478f6");
+    let (server, calendars) = calendars_server(
+        vec![own_calendar("personal", "Personal", 1), team.clone()],
+        Vec::new(),
+    );
+    let mock = server.start().await;
+    let connection = calendars_offered(&ctx, &mock).await;
+    calendar_sync(&ctx, &mock, connection).await;
+    assert_eq!(
+        calendars_here(&ctx, connection).await,
+        [
+            here("Personal", None, true),
+            here("Team", Some("#3478f6"), false)
+        ]
+    );
+    ctx.calendar_db
+        .write(move |conn| {
+            let personal = repo::caldav::connection_calendars(conn, connection)?
+                .into_iter()
+                .find(|calendar| calendar.url == "personal")
+                .unwrap();
+            repo::caldav::set_calendar_color(conn, personal.id, Some("#e87924"))
+        })
+        .await
+        .unwrap();
+    {
+        let mut server = calendars.lock().unwrap();
+        let mut personal = own_calendar("personal", "Mine", 1);
+        personal["isDefault"] = json!(false);
+        server.put_calendar(personal);
+        team["isDefault"] = json!(true);
+        team["color"] = json!("#26A269");
+        server.put_calendar(team.clone());
+    }
+    assert!(calendar_sync(&ctx, &mock, connection).await.changed);
+    assert_eq!(
+        calendars_here(&ctx, connection).await,
+        [
+            here("Mine", Some("#e87924"), false),
+            here("Team", Some("#26a269"), true)
+        ]
+    );
+    // So is a calendar made the default before it came here.
+    {
+        let mut server = calendars.lock().unwrap();
+        team["isDefault"] = json!(false);
+        server.put_calendar(team);
+        let mut trips = own_calendar("trips", "Trips", 3);
+        trips["isDefault"] = json!(true);
+        server.put_calendar(trips);
+    }
+    calendar_sync(&ctx, &mock, connection).await;
+    assert_eq!(
+        calendars_here(&ctx, connection).await,
+        [
+            here("Mine", Some("#e87924"), false),
+            here("Team", Some("#26a269"), false),
+            here("Trips", None, true)
+        ]
+    );
+    mock.task.abort();
+}
+
+#[path = "calendar_live_tests.rs"]
+mod calendar_live_tests;
+
+#[path = "filing_tests.rs"]
+mod filing_tests;
+#[path = "mail_live_tests.rs"]
+mod mail_live_tests;
+#[path = "rights_tests.rs"]
+mod rights_tests;
+#[path = "shares_tests.rs"]
+mod shares_tests;
+
+/// A move out of Trash that waits for its next try doesn't hold Empty Trash
+/// back, which leaves that message alone and deletes the others (#1336).
+#[tokio::test]
+async fn empty_trash_leaves_mail_whose_move_out_of_trash_waits() {
+    let trashed = |id: &str| {
+        let mut email = email(id, id);
+        email["mailboxIds"] = json!({"trash-remote": true});
+        email
+    };
+    let (_dir, ctx, config) = fixture().await;
+    let (moved, emptied) = ctx
+        .db
+        .write(|conn| {
+            conn.execute(
+                "INSERT INTO folders (id, account_id, path, role, jmap_id)
+                 VALUES (7, 1, 'Trash', 'trash', 'trash-remote')",
+                [],
+            )?;
+            // Back in the Inbox here already.
+            let (thread, message) =
+                crate::db::testutil::seed_message(conn, "sender@mail.example", "Kept", false);
+            repo::messages::set_jmap_remote(conn, message, "kept", None)?;
+            conn.execute(
+                "INSERT INTO message_folders (message_id, folder_id) VALUES (?1, 1)",
+                [message],
+            )?;
+            let payload = json!({"srcFolderId": 7, "targetFolderId": 1});
+            let moved = repo::actions::enqueue(
+                conn,
+                1,
+                "move",
+                Some(message),
+                Some(thread),
+                &payload,
+                None,
+            )?;
+            let payload = json!({"folderId": 7});
+            let emptied =
+                repo::actions::enqueue(conn, 1, "empty_trash", None, None, &payload, None)?;
+            Ok((moved, emptied))
+        })
+        .await
+        .unwrap();
+    let refusing = MockJmap {
+        emails: vec![trashed("kept"), trashed("old")],
+        refuse_updates: true,
+        ..MockJmap::default()
+    }
+    .start()
+    .await;
+    while execute_actions(&ctx, &config, &refusing.connected)
+        .await
+        .unwrap()
+    {}
+    assert_eq!(action(&ctx, moved).await.0, "pending");
+    assert_eq!(action(&ctx, emptied).await.0, "done");
+    assert_eq!(destroyed(&refusing), [json!("old")]);
 }

@@ -181,12 +181,17 @@ pub(crate) fn list(mut response: Value) -> Vec<Value> {
 }
 
 pub(crate) fn failure(method: &str, answer: Answer) -> CoreError {
-    match answer {
-        Answer::Failed { kind, description } => CoreError::Jmap(match description {
-            Some(description) => format!("{method} failed: {kind}: {description}"),
-            None => format!("{method} failed: {kind}"),
-        }),
-        Answer::Done(_) => CoreError::Jmap(format!("{method} answered unexpectedly")),
+    let Answer::Failed { kind, description } = answer else {
+        return CoreError::Jmap(format!("{method} answered unexpectedly"));
+    };
+    let message = match description {
+        Some(description) => format!("{method} failed: {kind}: {description}"),
+        None => format!("{method} failed: {kind}"),
+    };
+    match kind.as_str() {
+        // See `client::is_refusal`.
+        "forbidden" | "accountReadOnly" => CoreError::JmapRefused(message),
+        _ => CoreError::Jmap(message),
     }
 }
 
@@ -195,6 +200,16 @@ pub(crate) fn text(response: &Value, key: &str, method: &str) -> Result<String> 
         .as_str()
         .map(str::to_owned)
         .ok_or_else(|| CoreError::Jmap(format!("{method} omitted its {key}")))
+}
+
+/// Whether a /set's response has the change under `key` in `answered`: a
+/// map of those created or updated, or a list of those destroyed.
+pub(crate) fn took(response: &Value, answered: &str, key: &str) -> bool {
+    match &response[answered] {
+        Value::Object(changes) => changes.contains_key(key),
+        Value::Array(ids) => ids.iter().any(|id| id == key),
+        _ => false,
+    }
 }
 
 pub(crate) fn strings(value: &Value) -> Vec<String> {
