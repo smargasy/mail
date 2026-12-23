@@ -11992,6 +11992,10 @@ msgid "allowed senders domains exceptions tracking pixels"
 msgstr ""
 
 #: ui/dialogs/settings-dialog.slint
+msgid "Sender logos"
+msgstr ""
+
+#: ui/dialogs/settings-dialog.slint
 msgid "Links"
 msgstr ""
 
@@ -12500,6 +12504,12 @@ msgstr ""
 msgid ""
 "Includes sender icons and tracking pixels. When off, images load "
 "automatically only in mail from your allowed senders."
+msgstr ""
+
+#: ui/dialogs/settings-dialog.slint
+msgid ""
+"Shows a company's logo on its verified mail if a certificate authority has "
+"checked it. The logo is downloaded from an address the company chooses."
 msgstr ""
 
 #. "utm_source" is part of web addresses; it stays as it is.

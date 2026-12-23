@@ -1648,6 +1648,26 @@ it contains email addresses. **Import…** shows the new addresses and domains
 for you to review before adding them. Restoring a backup can remove allowed
 senders but never adds new ones.
 
+**Sender logos** in the same settings shows a company's own logo beside its
+mail, through [BIMI](https://bimigroup.org). It is off until you turn it on,
+and works without loading other images. A logo shows only when
+
+- the receiving server reports that the message passed DMARC, for received
+  mail outside Spam
+- the company's domain has forged mail rejected or sent to spam
+- a certificate from an authority that checks logos names that domain, is
+  still valid and hasn't been revoked.
+
+Mail that only claims to come from the company shows no logo, even in the
+same conversation. Neither does mail from shared domains such as `gmail.com`,
+where the sender isn't the company behind the address. To find a logo,
+Flectar Mail looks up the company's domain, never the part in front that a
+sender could use to tell readers apart, and downloads the certificate from the
+address the company gives there. It keeps a logo for 30 days before looking
+again, and doesn't ask about a company without one for 7 days. Sync carries
+the setting to your other devices, while restoring a backup can only turn it
+off.
+
 ## Links
 
 Links in mail open and copy without the codes senders add to track your
@@ -1999,7 +2019,8 @@ mailbox you add starts with the choice of the Outlook account it opens with.
 With a proxy in use, every connection goes through it, from mail, calendars,
 contacts, files and signing in to pictures in messages, sender icons,
 translation and the update check. When the proxy can't be reached, or turns a
-connection down, Flectar Mail says so and doesn't connect without it. Proxy
+connection down, Flectar Mail says so and doesn't connect without it. No new
+sender logos are looked up then, because that takes DNS questions. Proxy
 settings belong to the network a device is on, so backups leave them out.
 
 ## Importing accounts and mail

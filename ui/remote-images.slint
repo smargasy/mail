@@ -35,6 +35,9 @@ export global RemoteImages {
     callback choose-file();
     callback export-file();
     callback finish-import(bool);
+    // Certified logos of the companies mail comes from.
+    in property <bool> sender-logos;
+    callback set-sender-logos(bool);
 }
 
 export component RemoteImageDialog inherits ConfirmationDialog {

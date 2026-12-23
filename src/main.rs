@@ -181,6 +181,7 @@ mod rendering_report;
 mod retained_model;
 mod rich_compose;
 mod saved_searches;
+mod sender_logos;
 mod sender_picker;
 mod server_search;
 mod settings_controller;
@@ -919,6 +920,8 @@ struct InboxState {
     profile_avatar_pixel_sides: (u32, u32),
     profile_avatar_tx: UiSender<ProfileAvatarUpdate>,
     remote_images_enabled: bool,
+    /// Look for the certified logos of the companies mail comes from.
+    sender_logos_enabled: bool,
     /// Senders and domains whose authenticated messages load remote images
     /// automatically, without asking.
     remote_image_senders: flectar_mail_core::remote_images::RemoteImageRules,
@@ -1743,6 +1746,7 @@ impl InboxState {
             profile_avatar_pixel_sides: (0, 0),
             profile_avatar_tx,
             remote_images_enabled,
+            sender_logos_enabled: false,
             remote_image_senders: Default::default(),
             exclude_spam_trash_from_account_unread: false,
             mark_read: flectar_mail_core::models::MarkRead::Immediately,
@@ -5727,7 +5731,7 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
                 continue;
             }
             state.favicon_pending.remove(&update.domain);
-            if !state.remote_images_enabled {
+            if !state.wants_icon(&update.domain) {
                 continue;
             }
             let retry = match update.result {
@@ -7421,11 +7425,7 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
             let mut state = state_for_remote_images.borrow_mut();
             state.remote_images_enabled = enabled;
             state.kept.open.reset_images();
-            state.favicon_icons.clear();
-            state.favicon_pending.clear();
-            state.favicon_missing.clear();
-            state.favicon_retry.clear();
-            state.favicon_generation = state.favicon_generation.wrapping_add(1);
+            state.forget_sender_icons();
             state.favicon_loader = if enabled {
                 match FaviconLoader::new(&remote_images_cache_dir) {
                     Ok(loader) => Some(loader),
@@ -8203,6 +8203,7 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
     ai_features::install(&app, &state, &runtime);
     network::install(&app, &state, &runtime);
     block_sender::install(&app, &state, &runtime);
+    sender_logos::install(&app, &state, &runtime);
     remote_images::install(
         &app,
         &state,

@@ -593,7 +593,7 @@ fn render(windows: &Windows, reader: &WindowReader) {
         crate::mail_limits::show_selected(&host, Some(&row));
         crate::mail_view_model::apply_selected_favicon(
             &host,
-            state.favicon_icons.get(&shown.domain),
+            crate::sender_logos::sender_icon(&state.favicon_icons, &shown),
         );
         if reader.images_for.get() != Some(shown.id) {
             reader.images_for.set(None);
