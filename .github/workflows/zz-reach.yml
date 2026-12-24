@@ -1,0 +1,80 @@
+name: What a finger reaches
+
+# Temporary, on a throwaway branch: runs the interface tests of a change, and
+# opens every page of the app on small phones to see what can't be reached.
+# It needs no secret.
+on:
+  push:
+    branches:
+      - tmp/probe-field-survey
+
+permissions:
+  contents: read
+
+concurrency:
+  group: probe-field-survey
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  run:
+    name: ${{ matrix.name }}
+    timeout-minutes: 90
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: The changed tests
+            what: tests
+          - name: Every page on small phones
+            what: survey
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/linux-build-setup
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          key: quality-default
+          save-if: false
+      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+        with:
+          tool: cargo-nextest@0.9.152
+          fallback: none
+      - name: Tests
+        if: matrix.what == 'tests'
+        run: |
+          rm tests/reach_states.rs tests/field_survey.rs
+          cargo nextest run --workspace --locked --no-fail-fast \
+            --test dialog_back --test phone_edges --test text_fit --test composer_scrolling \
+            --test form_card --test move_dialog_input --test settings_back
+      - name: The pages with a field, and the dialogs
+        if: matrix.what == 'survey'
+        run: |
+          mkdir -p survey-out/pictures
+          SURVEY_PICTURES="$PWD/survey-out/pictures" cargo nextest run --workspace --locked --no-fail-fast \
+            --test field_survey --success-output final --failure-output final 2>&1 | tee survey-out/log.txt
+          grep -c '^ *SURVEY|' survey-out/log.txt
+      - name: The states of the text test
+        if: always() && matrix.what == 'survey'
+        run: |
+          mkdir -p survey-out/pictures
+          SURVEY_PICTURES="$PWD/survey-out/pictures" cargo nextest run --workspace --locked --no-fail-fast \
+            --test reach_states --success-output final --failure-output final 2>&1 | tee survey-out/states.txt
+          grep -c '^ *REACHED|' survey-out/states.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always() && matrix.what == 'survey'
+        with:
+          name: survey
+          path: survey-out/
+          retention-days: 3
+          if-no-files-found: error

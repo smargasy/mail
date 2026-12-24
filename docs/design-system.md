@@ -283,7 +283,17 @@ light paper and `dark-link` on dark. An error is in
 ## Dialogs
 
 A dialog is a card in the middle of the dimmed window, a `DialogSurface`. It is
-as tall as its contents and scrolls them where the window is lower. Escape,
+as tall as its contents and scrolls them where the window is lower. What is
+shared by several has a card of its own in `ui/components/`:
+
+| | Card |
+| --- | --- |
+| A form | `FormCard`. On a page too low for its fields it scrolls with its title and its buttons |
+| Finding one of many, such as a folder, a label or a font | `PickerCard`, a search field over a list that arrows move through |
+| What one account has, such as its folders or its calendars | `AccountListCard`, rows with a column for each switch |
+
+A list that scrolls by itself never stands in a card that scrolls, where a finger
+on it would move only the list. Escape,
 Android's back and a mouse's back button close the one on top, and so does a
 window's close button on a computer. For the last three `ui/app.slint` counts up
 `DialogBack.presses`, or `DialogBack.view-presses` for a dialog that Mail or the
@@ -409,8 +419,12 @@ measures in `SidebarStyle`. Every sidebar has the same background.
   keyboard off a scroll view's room by itself.
 - A phone held sideways leaves little more than a row, a line of text and a bar
   above its keyboard. The rows above a text scroll there, and the text and the bar
-  stay in view, as in the composer. A field without any room to show loses the
-  cursor.
+  stay in view, as in the composer. On a small phone the composer's bar goes while
+  the cursor is in a row, so that 24 px of the text are left to tap. A field
+  without any room to show loses the cursor.
+- A list that a computer opens beside its button is a page of its own on a phone,
+  such as an open message's labels. Its search field waits for a tap, since the
+  keyboard would cover the choices (`PickerCard`).
 - A tap into a field shows the keyboard again after it was put away. A `TextInput`
   does so by itself. Where the app draws the text and lays a `TouchArea` over the
   input, as for a message's text, Rust calls
@@ -1127,9 +1141,8 @@ have the workspace's checks and tests build the app in that look. On Android
 it is the Android crate built again with its `look-material` feature
 (`scripts/build-android-libraries.sh`). The iOS app takes hours to build
 once, so its two builds are two jobs that run at once, and a third packages
-what they made. The Mac app is built the same way on Intel, where one job
-for both builds would come close to the six hours a job gets. On Apple
-silicon one job builds both, which leaves macOS runners for the iOS builds.
+what they made. The Mac app is built the same way for each of its two
+architectures.
 
 It was measured on Windows on x64 on 2026-12-20, with 12 starts of each side
 by turns, each on a fresh profile. Flectar Mail's own look with the check

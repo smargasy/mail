@@ -12,10 +12,14 @@ slint::slint! {
     #[library_path(look) = "ui/looks/flectar"]
     import { MoveDialog, MovePickerUi } from "../ui/dialogs/move-dialog.slint";
     export { MovePickerUi, MoveTargetRow } from "../ui/dialogs/move-dialog.slint";
+    export { PopupMenuSpace } from "../ui/components/popup-menu.slint";
+    export { Shortcuts } from "../ui/shortcuts.slint";
 
     export component MoveDialogHarness inherits Window {
         width: 600px;
         height: 560px;
+        // A text field has the cursor, and a phone shows its keyboard.
+        out property <bool> typing: TextInputInterface.text-input-focused;
         if MovePickerUi.open : MoveDialog {
             width: parent.width;
             height: parent.height;
@@ -197,4 +201,50 @@ fn escape_close_and_clicks_outside_dismiss_without_moving() {
     picker.click(300.0, row_center(2));
     assert!(picker.is_open(), "a heading is not a folder to move to");
     assert!(picker.chosen().is_empty());
+}
+
+/// The keyboard on the screen of a phone or a tablet would cover the folders, so there
+/// the search field waits for a tap. With a keyboard attached, its keys still move
+/// through the folders and search right away.
+#[test]
+fn on_a_touch_screen_the_search_field_waits_for_a_tap() {
+    let picker = Picker::new();
+    picker.ui.global::<PopupMenuSpace>().set_touch(true);
+    picker
+        .ui
+        .global::<Shortcuts>()
+        .on_types(|text| text.chars().all(char::is_alphanumeric));
+
+    picker.open();
+    assert!(!picker.ui.get_typing(), "the list has the focus");
+    picker.press(Key::DownArrow);
+    picker.press(Key::Return);
+    assert_eq!(picker.chosen(), [0], "arrows and Return choose");
+
+    picker.open();
+    picker.press("t");
+    picker.press("r");
+    assert_eq!(*picker.searches.borrow(), ["t", "tr"], "letters search");
+    assert!(picker.ui.get_typing(), "and go on in the search field");
+    picker.press(Key::Escape);
+    assert!(!picker.is_open());
+
+    let folders = picker.ui.global::<MovePickerUi>();
+    folders.set_query("".into());
+    picker.open();
+    // The search field follows the title row.
+    picker.click(300.0, CARD_TOP + 12.0 + 40.0 + 10.0 + 18.0);
+    assert!(picker.ui.get_typing(), "a tap puts the cursor in it");
+    picker.press(Key::Escape);
+
+    folders.set_rows(ModelRc::new(VecModel::from(vec![row(0, "new-folder", "")])));
+    picker.open();
+    picker.press(Key::Return);
+    picker.open();
+    assert!(picker.ui.get_typing(), "a new folder needs its name");
+    picker.press(Key::Escape);
+    assert!(
+        picker.is_open() && !picker.ui.get_typing(),
+        "Cancel leads back to the list"
+    );
 }
